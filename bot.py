@@ -1213,7 +1213,8 @@ def send_long_message(chat_id, text):
 def webhook():
     ensure_flusher_started()
     update = request.get_json(silent=True) or {}
-    print(f"[webhook] получено обновление: {update}", flush=True)
+    update_kind = "callback_query" if "callback_query" in update else "message" if "message" in update else "other"
+    print(f"[webhook] получено обновление update_id={update.get('update_id')}, type={update_kind}", flush=True)
 
     if is_duplicate_update(update.get("update_id")):
         print(f"[webhook] update_id={update.get('update_id')} уже обработан ранее — это повтор от Telegram, пропускаю", flush=True)
