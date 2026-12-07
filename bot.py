@@ -1363,7 +1363,7 @@ def webhook():
     caption = (msg.get("caption") or "").strip()
     print(f"[webhook] фото получено, media_group_id={media_group_id}, caption={caption!r}", flush=True)
 
-    if SOURCE_GROUP_CHAT_ID and str(chat_id) != SOURCE_GROUP_CHAT_ID:
+    if SOURCE_GROUP_CHAT_ID and str(chat_id) not in {SOURCE_GROUP_CHAT_ID, str(MANAGER_CHAT_ID)}:
         print(f"[webhook] игнорирую фото из неразрешённого чата {chat_id}", flush=True)
         return "ok"
 
