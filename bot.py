@@ -15,7 +15,8 @@ import requests
 app = Flask(__name__)
 
 TELEGRAM_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-ANTHROPIC_API_KEY = os.environ["ANTHROPIC_API_KEY"]
+OPENAI_API_KEY = os.environ["OPENAI_API_KEY"]
+OPENAI_MODEL = os.environ.get("OPENAI_MODEL", "gpt-4.1")
 APPS_SCRIPT_URL = os.environ["APPS_SCRIPT_URL"]
 MANAGER_CHAT_ID = os.environ["MANAGER_CHAT_ID"]
 SHEET_NAME = os.environ.get("SHEET_NAME", "июнь 2026")
@@ -271,30 +272,45 @@ SYSTEM_PROMPT = (
 
 
 def recognize_invoice(images_base64, caption=""):
-    content = [
-        {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": img}}
-        for img in images_base64
-    ]
     user_text = "Распознай эту накладную и верни только JSON."
     if caption:
         user_text += f"\n\nТекстовая подпись бармена к этому сообщению: «{caption}»"
-    content.append({"type": "text", "text": user_text})
+    content = [{"type": "input_text", "text": user_text}]
+    content.extend({"type": "input_image", "image_url": f"data:image/jpeg;base64,{img}", "detail": "high"} for img in images_base64)
+
+    output_schema = {
+        "type": "object",
+        "properties": {
+            "postavshik": {"type": "string"},
+            "postavshik_candidates": {"type": "array", "items": {"type": "string"}},
+            "pokupatel": {"type": "string"},
+            "date": {"type": "string"},
+            "summa_bez_naloga": {"type": ["number", "null"]},
+            "summa_naloga": {"type": ["number", "null"]},
+            "summa": {"type": ["number", "null"]},
+            "summa_candidates": {"type": "array", "items": {"type": "number"}},
+            "kommentarii": {"type": "string"},
+            "uverennost": {"type": "string", "enum": ["high", "medium", "low"]},
+        },
+        "required": ["postavshik", "postavshik_candidates", "pokupatel", "date", "summa_bez_naloga", "summa_naloga", "summa", "summa_candidates", "kommentarii", "uverennost"],
+        "additionalProperties": False,
+    }
 
     last_error = None
     for attempt in range(1, 3):  # одна попытка + один автоповтор
         try:
             resp = requests.post(
-                "https://api.anthropic.com/v1/messages",
+                "https://api.openai.com/v1/responses",
                 headers={
-                    "x-api-key": ANTHROPIC_API_KEY,
-                    "anthropic-version": "2023-06-01",
+                    "Authorization": f"Bearer {OPENAI_API_KEY}",
                     "content-type": "application/json",
                 },
                 json={
-                    "model": "claude-sonnet-4-6",
-                    "max_tokens": 1000,
-                    "system": SYSTEM_PROMPT,
-                    "messages": [{"role": "user", "content": content}],
+                    "model": OPENAI_MODEL,
+                    "max_output_tokens": 1000,
+                    "instructions": SYSTEM_PROMPT,
+                    "input": [{"role": "user", "content": content}],
+                    "text": {"format": {"type": "json_schema", "name": "invoice", "strict": True, "schema": output_schema}},
                 },
                 timeout=60,
             )
@@ -303,13 +319,11 @@ def recognize_invoice(images_base64, caption=""):
                 print(f"[recognize_invoice] тело ответа при ошибке: {resp.text[:500]}", flush=True)
             resp.raise_for_status()
             data = resp.json()
-            text = "".join(block.get("text", "") for block in data.get("content", []))
+            text = data.get("output_text", "")
             print(f"[recognize_invoice] попытка {attempt}: сырой текст ответа модели: {text!r}", flush=True)
-            json_match = re.search(r"\{.*\}", text, re.DOTALL)
-            clean = json_match.group(0) if json_match else text.strip()
-            if not clean:
+            if not text:
                 raise ValueError(f"Пустой ответ от ИИ (попытка {attempt}). Полный ответ API: {data}")
-            return json.loads(clean)
+            return json.loads(text)
         except Exception as e:
             last_error = e
             print(f"[recognize_invoice] попытка {attempt} не удалась: {repr(e)}", flush=True)
