@@ -575,7 +575,6 @@ def process_cheese_invoice(images_base64, caption, file_ids=None):
         )
         return "error"
 
-    tg_send_invoice_photos(MANAGER_CHAT_ID, file_ids)
     if result.get("status") == "ok":
         tg_send_message(
             MANAGER_CHAT_ID,
@@ -584,6 +583,7 @@ def process_cheese_invoice(images_base64, caption, file_ids=None):
             f"Строка {result.get('row')} в листе «{result.get('sheet')}»",
         )
     else:
+        tg_send_invoice_photos(MANAGER_CHAT_ID, file_ids)
         tg_send_message(
             MANAGER_CHAT_ID,
             f"❌ Ошибка записи в таблицу: {result.get('message')}\n"
@@ -664,7 +664,6 @@ def process_invoice(images_base64, caption="", file_ids=None):
         )
         return "error"
 
-    tg_send_invoice_photos(MANAGER_CHAT_ID, file_ids)
     if result.get("status") == "ok":
         extra_note = ""
         if parsed.get("uverennost") in ("low", "medium"):
@@ -679,6 +678,7 @@ def process_invoice(images_base64, caption="", file_ids=None):
             ),
         )
     else:
+        tg_send_invoice_photos(MANAGER_CHAT_ID, file_ids)
         tg_send_message(
             MANAGER_CHAT_ID,
             f"❌ Ошибка записи в таблицу: {result.get('message')}\n"
@@ -689,7 +689,7 @@ def process_invoice(images_base64, caption="", file_ids=None):
     return "ok"
 
 
-BATCH_QUIET_DELAY = 30  # секунд тишины после последнего фото, прежде чем начать пакет
+BATCH_QUIET_DELAY = 5  # секунд тишины после последнего фото перед началом обработки
 invoice_queue = []
 queue_lock = threading.Lock()
 last_incoming_ts = 0.0
