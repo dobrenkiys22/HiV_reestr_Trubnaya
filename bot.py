@@ -753,13 +753,13 @@ def run_batch(batch):
                     pass
                 status = "error"
             counts[status if status in counts else "error"] += 1
-        lines = []
-        if counts["pending"]:
-            lines.append(f"⏳ Ждут вашего выбора кнопками выше: {counts['pending']}")
-        if counts["error"]:
-            lines.append(f"⚠️ Не внесены из-за ошибки (см. сообщения выше): {counts['error']}")
-        if lines:
-            tg_send_message(MANAGER_CHAT_ID, "\n".join(lines))
+        tg_send_message(
+            MANAGER_CHAT_ID,
+            f"🏁 Разбор закончен. Получено накладных: {n}.\n"
+            f"✅ Успешно внесено: {counts['ok']}\n"
+            f"⚠️ Ошибок: {counts['error']}\n"
+            f"⏳ Ожидают вашего подтверждения: {counts['pending']}",
+        )
     finally:
         with queue_lock:
             batch_running = False
