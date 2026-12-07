@@ -1239,6 +1239,16 @@ def webhook():
         return "ok"
 
     if "text" in msg:
+        text = msg["text"].strip()
+        sender_id = msg.get("from", {}).get("id")
+        chat_type = msg.get("chat", {}).get("type")
+        if (text.split("@", 1)[0] == "/chatid"
+                and str(sender_id) == str(MANAGER_CHAT_ID)
+                and chat_type in ("group", "supergroup")):
+            tg_send_message(MANAGER_CHAT_ID, f"ID группы для SOURCE_GROUP_CHAT_ID: {chat_id}")
+            return "ok"
+
+    if "text" in msg:
         if not is_manager_chat:
             print(f"[webhook] игнорирую текстовое сообщение из чата {chat_id}", flush=True)
             return "ok"
