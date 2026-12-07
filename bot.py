@@ -19,12 +19,14 @@ OPENAI_API_KEY = os.environ["OPENAI_API_KEY"]
 OPENAI_MODEL = os.environ.get("OPENAI_MODEL", "gpt-4.1")
 APPS_SCRIPT_URL = os.environ["APPS_SCRIPT_URL"]
 MANAGER_CHAT_ID = os.environ["MANAGER_CHAT_ID"]
+SOURCE_GROUP_CHAT_ID = os.environ.get("SOURCE_GROUP_CHAT_ID", "").strip()
 SHEET_NAME = os.environ.get("SHEET_NAME", "июнь 2026")
 
 TELEGRAM_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
 
 # Временное хранилище альбомов (несколько фото одной накладной, отправленных как альбом)
 pending_albums = {}
+ignored_media_groups = {}
 ALBUM_FLUSH_DELAY = 3  # секунд ожидания, прежде чем считать альбом собранным
 albums_lock = threading.Lock()
 
@@ -142,13 +144,13 @@ def tg_answer_callback_query(callback_query_id, text=None):
         print("Не удалось ответить на callback_query:", e)
 
 
-def tg_react_heart(chat_id, message_id):
+def tg_react(chat_id, message_id, emoji):
     if not chat_id or not message_id:
         return
     try:
         r = requests.post(
             f"{TELEGRAM_API}/setMessageReaction",
-            json={"chat_id": chat_id, "message_id": message_id, "reaction": [{"type": "emoji", "emoji": "❤️"}]},
+            json={"chat_id": chat_id, "message_id": message_id, "reaction": [{"type": "emoji", "emoji": emoji}]},
             timeout=15,
         )
         r.raise_for_status()
@@ -157,6 +159,39 @@ def tg_react_heart(chat_id, message_id):
             print(f"Не удалось поставить реакцию на сообщение {message_id}: {result}", flush=True)
     except Exception as e:
         print(f"Не удалось поставить реакцию на сообщение {message_id}: {e}", flush=True)
+
+
+def tg_react_heart(chat_id, message_id):
+    tg_react(chat_id, message_id, "❤️")
+
+
+def caption_has_money_amount(caption):
+    """Detect an explicitly marked ruble price or a bare trailing amount.
+
+    The Russian abbreviation 'гр' denotes grams and deliberately does not match.
+    """
+    text = (caption or "").strip().replace("\u00a0", " ").replace("\u202f", " ")
+    if not text:
+        return False
+
+    number = r"(?:\d{1,3}(?:[ ]\d{3})+|\d+)(?:[,.]\d{1,2})?"
+    ruble = r"(?:₽|р(?:уб(?:ль|ля|лей)?\.?)?\.?)"
+    if re.search(rf"(?<!\w){number}\s*{ruble}(?![а-яё])", text, re.IGNORECASE):
+        return True
+    if re.search(rf"(?<![а-яё]){ruble}\s*{number}(?!\w)", text, re.IGNORECASE):
+        return True
+
+    # Do not mistake a date at the end of an invoice caption for a price.
+    if re.search(r"(?:^|\s)\d{1,2}[./-]\d{1,2}(?:[./-]\d{2,4})?\s*$", text):
+        return False
+
+    trailing_amount = re.search(rf"(?<!\w)({number})\s*$", text)
+    if not trailing_amount:
+        return False
+    # An unmarked number is only treated as money if it has at least three digits,
+    # or contains decimal kopeks (e.g. 50.00). Units such as 'гр' prevent a match.
+    digits = re.sub(r"\D", "", trailing_amount.group(1))
+    return len(digits) >= 3
 
 
 def tg_remove_keyboard(chat_id, message_id):
@@ -629,6 +664,12 @@ def supplier_from_caption(caption):
 def process_invoice(images_base64, caption="", file_ids=None, source_chat_id=None, source_message_ids=None):
     print(f"[process_invoice] старт, фото в накладной: {len(images_base64)}, подпись: {caption!r}", flush=True)
 
+    if caption_has_money_amount(caption):
+        for message_id in source_message_ids or []:
+            tg_react(source_chat_id or MANAGER_CHAT_ID, message_id, "👀")
+        print("[process_invoice] пропускаю фото с суммой в подписи", flush=True)
+        return "skipped"
+
     if is_cheese_invoice_caption(caption):
         return process_cheese_invoice(images_base64, caption, file_ids, source_chat_id, source_message_ids)
 
@@ -714,7 +755,7 @@ def global_touch():
         last_incoming_ts = time.time()
 
 
-def enqueue_invoice(images, caption, file_ids, source_chat_id=None, source_message_ids=None):
+def enqueue_invoice(images, caption, file_ids, source_chat_id=None, source_message_ids=None, media_group_id=None):
     """Кладёт накладную в очередь и сдвигает таймер «тишины»."""
     global last_incoming_ts
     with queue_lock:
@@ -724,6 +765,7 @@ def enqueue_invoice(images, caption, file_ids, source_chat_id=None, source_messa
             "file_ids": file_ids,
             "source_chat_id": source_chat_id,
             "source_message_ids": source_message_ids or [],
+            "media_group_id": media_group_id,
         })
         last_incoming_ts = time.time()
 
@@ -741,7 +783,7 @@ def run_batch(batch):
     try:
         n = len(batch)
         tg_send_message(MANAGER_CHAT_ID, f"📥 Получено накладных: {n}. Начинаю вносить в реестр.")
-        counts = {"ok": 0, "pending": 0, "error": 0}
+        counts = {"ok": 0, "pending": 0, "error": 0, "skipped": 0}
         for item in batch:
             try:
                 status = process_invoice(item["images"], item["caption"], item["file_ids"], item.get("source_chat_id"), item.get("source_message_ids"))
@@ -783,6 +825,7 @@ def album_flusher():
                             "images": entry["images"],
                             "file_ids": entry.get("file_ids", []),
                             "source_chat_id": entry.get("source_chat_id"),
+                            "media_group_id": gid,
                             # Telegram applies a media-group reaction to its first message.
                             "source_message_ids": entry.get("source_message_ids", [])[:1],
                             "caption": entry["caption"],
@@ -791,7 +834,7 @@ def album_flusher():
                 albums_waiting = bool(pending_albums)
             for entry_data in to_process:
                 print(f"[album_flusher] альбом в очередь, фото: {len(entry_data['images'])}, подпись: {entry_data['caption']!r}", flush=True)
-                enqueue_invoice(entry_data["images"], entry_data["caption"], entry_data["file_ids"], entry_data["source_chat_id"], entry_data["source_message_ids"])
+                enqueue_invoice(entry_data["images"], entry_data["caption"], entry_data["file_ids"], entry_data["source_chat_id"], entry_data["source_message_ids"], entry_data["media_group_id"])
 
             batch = None
             with queue_lock:
@@ -1188,7 +1231,16 @@ def webhook():
 
     chat_id = msg["chat"]["id"]
 
+    is_manager_chat = str(chat_id) == str(MANAGER_CHAT_ID)
+    is_source_group = bool(SOURCE_GROUP_CHAT_ID) and str(chat_id) == SOURCE_GROUP_CHAT_ID
+    if SOURCE_GROUP_CHAT_ID and not (is_manager_chat or is_source_group):
+        print(f"[webhook] игнорирую обновление из неразрешённого чата {chat_id}", flush=True)
+        return "ok"
+
     if "text" in msg:
+        if not is_manager_chat:
+            print(f"[webhook] игнорирую текстовое сообщение из чата {chat_id}", flush=True)
+            return "ok"
         text = msg["text"].strip()
 
         WAKE_BUTTON_TEXT = "☕ Разбудить бота"
@@ -1290,6 +1342,9 @@ def webhook():
             return "ok"
 
     if "photo" not in msg:
+        if not is_manager_chat:
+            print(f"[webhook] игнорирую не-фото сообщение из чата {chat_id}", flush=True)
+            return "ok"
         if "document" in msg:
             doc = msg["document"]
             file_name = doc.get("file_name", "")
@@ -1306,6 +1361,32 @@ def webhook():
     media_group_id = msg.get("media_group_id")
     caption = (msg.get("caption") or "").strip()
     print(f"[webhook] фото получено, media_group_id={media_group_id}, caption={caption!r}", flush=True)
+
+    if SOURCE_GROUP_CHAT_ID and str(chat_id) != SOURCE_GROUP_CHAT_ID:
+        print(f"[webhook] игнорирую фото из неразрешённого чата {chat_id}", flush=True)
+        return "ok"
+
+    if media_group_id:
+        with albums_lock:
+            for old_group_id, seen_at in list(ignored_media_groups.items()):
+                if time.time() - seen_at > 3600:
+                    del ignored_media_groups[old_group_id]
+            if media_group_id in ignored_media_groups:
+                ignored_media_groups[media_group_id] = time.time()
+                global_touch()
+                return "ok"
+
+    if caption_has_money_amount(caption):
+        if media_group_id:
+            with albums_lock:
+                pending_albums.pop(media_group_id, None)
+                ignored_media_groups[media_group_id] = time.time()
+            with queue_lock:
+                invoice_queue[:] = [item for item in invoice_queue if item.get("media_group_id") != media_group_id]
+        tg_react(chat_id, msg["message_id"], "👀")
+        global_touch()
+        print("[webhook] фото с суммой в подписи пропущено", flush=True)
+        return "ok"
 
     try:
         file_path = tg_get_file_path(file_id)
@@ -1332,7 +1413,7 @@ def webhook():
         print(f"[webhook] фото добавлено в альбом {media_group_id}, всего в альбоме: {len(entry['images'])}", flush=True)
     else:
         print("[webhook] одиночное фото, кладу в очередь", flush=True)
-        enqueue_invoice([img_b64], caption, [file_id], chat_id, [msg["message_id"]])
+        enqueue_invoice([img_b64], caption, [file_id], chat_id, [msg["message_id"]], media_group_id)
 
     return "ok"
 
