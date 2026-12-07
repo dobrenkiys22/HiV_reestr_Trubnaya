@@ -142,6 +142,23 @@ def tg_answer_callback_query(callback_query_id, text=None):
         print("Не удалось ответить на callback_query:", e)
 
 
+def tg_react_heart(chat_id, message_id):
+    if not chat_id or not message_id:
+        return
+    try:
+        r = requests.post(
+            f"{TELEGRAM_API}/setMessageReaction",
+            json={"chat_id": chat_id, "message_id": message_id, "reaction": [{"type": "emoji", "emoji": "❤️"}]},
+            timeout=15,
+        )
+        r.raise_for_status()
+        result = r.json()
+        if not result.get("ok"):
+            print(f"Не удалось поставить реакцию на сообщение {message_id}: {result}", flush=True)
+    except Exception as e:
+        print(f"Не удалось поставить реакцию на сообщение {message_id}: {e}", flush=True)
+
+
 def tg_remove_keyboard(chat_id, message_id):
     try:
         requests.post(
@@ -385,7 +402,7 @@ def format_success_message(postavshik, pokupatel, date, summa, result, extra_not
     )
 
 
-def ask_for_sum_confirmation(parsed, file_ids=None):
+def ask_for_sum_confirmation(parsed, file_ids=None, source_chat_id=None, source_message_ids=None):
     """Отправляет менеджеру кнопки с вариантами суммы, ничего не записывая в таблицу пока."""
     conf_id = uuid.uuid4().hex[:10]
     candidates = parsed.get("summa_candidates") or []
@@ -398,6 +415,8 @@ def ask_for_sum_confirmation(parsed, file_ids=None):
             "date": parsed.get("date", ""),
             "candidates": candidates,
             "file_ids": file_ids or [],
+            "source_chat_id": source_chat_id,
+            "source_message_ids": source_message_ids or [],
         }
 
     buttons = []
@@ -420,7 +439,7 @@ def ask_for_sum_confirmation(parsed, file_ids=None):
     tg_send_message(MANAGER_CHAT_ID, text, reply_markup={"inline_keyboard": buttons})
 
 
-def ask_for_supplier_confirmation(parsed, file_ids=None):
+def ask_for_supplier_confirmation(parsed, file_ids=None, source_chat_id=None, source_message_ids=None):
     """Отправляет менеджеру кнопки с вариантами названия поставщика — когда подпись бармена
     и текст на фото называют явно разных поставщиков и ИИ не может решить сам.
     Ничего не пишет в таблицу, пока менеджер не выберет вариант."""
@@ -436,6 +455,8 @@ def ask_for_supplier_confirmation(parsed, file_ids=None):
             "kommentarii": parsed.get("kommentarii", ""),
             "candidates": candidates,
             "file_ids": file_ids or [],
+            "source_chat_id": source_chat_id,
+            "source_message_ids": source_message_ids or [],
         }
 
     buttons = []
@@ -470,7 +491,7 @@ def proceed_after_supplier_chosen(chat_id, entry, chosen_postavshik):
             "kommentarii": entry.get("kommentarii", ""),
             "summa_candidates": summa_candidates,
         }
-        ask_for_sum_confirmation(fake_parsed, entry.get("file_ids"))
+        ask_for_sum_confirmation(fake_parsed, entry.get("file_ids"), entry.get("source_chat_id"), entry.get("source_message_ids"))
         return
 
     try:
@@ -480,13 +501,11 @@ def proceed_after_supplier_chosen(chat_id, entry, chosen_postavshik):
         tg_send_message(chat_id, f"⚠️ Не удалось записать в таблицу: {e}{timeout_hint(e)}")
         return
 
-    tg_send_invoice_photos(chat_id, entry.get("file_ids"))
     if result.get("status") == "ok":
-        tg_send_message(
-            chat_id,
-            format_success_message(chosen_postavshik, entry.get("pokupatel", ""), entry.get("date", ""), entry.get("summa"), result),
-        )
+        for message_id in entry.get("source_message_ids", []):
+            tg_react_heart(entry.get("source_chat_id") or chat_id, message_id)
     else:
+        tg_send_invoice_photos(chat_id, entry.get("file_ids"))
         tg_send_message(chat_id, f"❌ Ошибка записи в таблицу: {result.get('message')}")
 
 
@@ -538,7 +557,7 @@ def extract_date_from_caption(caption):
     return f"{day_i:02d}.{month_i:02d}.{year_i}"
 
 
-def process_cheese_invoice(images_base64, caption, file_ids=None):
+def process_cheese_invoice(images_base64, caption, file_ids=None, source_chat_id=None, source_message_ids=None):
     """Рукописная накладная на сыр — всегда поставщик 'Амоев'. В таблицу пишем дату и
     слово 'сыры' в номер накладной, сумму не указываем (её на таких накладных нет)."""
     print(f"[process_cheese_invoice] обрабатываю накладную на сыр, подпись: {caption!r}", flush=True)
@@ -576,12 +595,8 @@ def process_cheese_invoice(images_base64, caption, file_ids=None):
         return "error"
 
     if result.get("status") == "ok":
-        tg_send_message(
-            MANAGER_CHAT_ID,
-            f"✅ Записано: {CHEESE_SUPPLIER_NAME} (сыры)\n"
-            f"Дата: {date_str}\n"
-            f"Строка {result.get('row')} в листе «{result.get('sheet')}»",
-        )
+        for message_id in source_message_ids or []:
+            tg_react_heart(source_chat_id or MANAGER_CHAT_ID, message_id)
     else:
         tg_send_invoice_photos(MANAGER_CHAT_ID, file_ids)
         tg_send_message(
@@ -611,11 +626,11 @@ def supplier_from_caption(caption):
     return name if len(name) >= 2 else None
 
 
-def process_invoice(images_base64, caption="", file_ids=None):
+def process_invoice(images_base64, caption="", file_ids=None, source_chat_id=None, source_message_ids=None):
     print(f"[process_invoice] старт, фото в накладной: {len(images_base64)}, подпись: {caption!r}", flush=True)
 
     if is_cheese_invoice_caption(caption):
-        return process_cheese_invoice(images_base64, caption, file_ids)
+        return process_cheese_invoice(images_base64, caption, file_ids, source_chat_id, source_message_ids)
 
     try:
         parsed = recognize_invoice(images_base64, caption)
@@ -635,7 +650,7 @@ def process_invoice(images_base64, caption="", file_ids=None):
     supplier_candidates = [c for c in (parsed.get("postavshik_candidates") or []) if c]
     if supplier_candidates:
         print(f"[process_invoice] нужна ручная проверка поставщика, кандидаты: {supplier_candidates}", flush=True)
-        ask_for_supplier_confirmation(parsed, file_ids)
+        ask_for_supplier_confirmation(parsed, file_ids, source_chat_id, source_message_ids)
         return "pending"
 
     candidates = [c for c in (parsed.get("summa_candidates") or []) if c is not None]
@@ -643,7 +658,7 @@ def process_invoice(images_base64, caption="", file_ids=None):
 
     if needs_confirmation:
         print(f"[process_invoice] нужна ручная проверка суммы, кандидаты: {candidates}", flush=True)
-        ask_for_sum_confirmation(parsed, file_ids)
+        ask_for_sum_confirmation(parsed, file_ids, source_chat_id, source_message_ids)
         return "pending"
 
     try:
@@ -665,18 +680,15 @@ def process_invoice(images_base64, caption="", file_ids=None):
         return "error"
 
     if result.get("status") == "ok":
+        for message_id in source_message_ids or []:
+            tg_react_heart(source_chat_id or MANAGER_CHAT_ID, message_id)
         extra_note = ""
         if parsed.get("uverennost") in ("low", "medium"):
             extra_note = "⚠️ Не 100% уверенность в распознавании — пожалуйста, проверь эту строку."
         if parsed.get("kommentarii"):
             extra_note = (extra_note + " " if extra_note else "") + parsed.get("kommentarii")
-        tg_send_message(
-            MANAGER_CHAT_ID,
-            format_success_message(
-                parsed.get("postavshik"), parsed.get("pokupatel"), parsed.get("date"),
-                parsed.get("summa"), result, extra_note,
-            ),
-        )
+        if extra_note:
+            print(f"[process_invoice] замечание при успешной записи: {extra_note}", flush=True)
     else:
         tg_send_invoice_photos(MANAGER_CHAT_ID, file_ids)
         tg_send_message(
@@ -689,7 +701,7 @@ def process_invoice(images_base64, caption="", file_ids=None):
     return "ok"
 
 
-BATCH_QUIET_DELAY = 5  # секунд тишины после последнего фото перед началом обработки
+BATCH_QUIET_DELAY = 30  # секунд без новых фото перед началом обработки партии
 invoice_queue = []
 queue_lock = threading.Lock()
 last_incoming_ts = 0.0
@@ -702,11 +714,17 @@ def global_touch():
         last_incoming_ts = time.time()
 
 
-def enqueue_invoice(images, caption, file_ids):
+def enqueue_invoice(images, caption, file_ids, source_chat_id=None, source_message_ids=None):
     """Кладёт накладную в очередь и сдвигает таймер «тишины»."""
     global last_incoming_ts
     with queue_lock:
-        invoice_queue.append({"images": images, "caption": caption, "file_ids": file_ids})
+        invoice_queue.append({
+            "images": images,
+            "caption": caption,
+            "file_ids": file_ids,
+            "source_chat_id": source_chat_id,
+            "source_message_ids": source_message_ids or [],
+        })
         last_incoming_ts = time.time()
 
 
@@ -726,7 +744,7 @@ def run_batch(batch):
         counts = {"ok": 0, "pending": 0, "error": 0}
         for item in batch:
             try:
-                status = process_invoice(item["images"], item["caption"], item["file_ids"])
+                status = process_invoice(item["images"], item["caption"], item["file_ids"], item.get("source_chat_id"), item.get("source_message_ids"))
             except Exception as e:
                 print(f"[run_batch] ОШИБКА обработки накладной: {repr(e)}", flush=True)
                 try:
@@ -735,12 +753,13 @@ def run_batch(batch):
                     pass
                 status = "error"
             counts[status if status in counts else "error"] += 1
-        lines = [f"🏁 Закончил. Внесено в реестр: {counts['ok']} из {n}."]
+        lines = []
         if counts["pending"]:
             lines.append(f"⏳ Ждут вашего выбора кнопками выше: {counts['pending']}")
         if counts["error"]:
             lines.append(f"⚠️ Не внесены из-за ошибки (см. сообщения выше): {counts['error']}")
-        tg_send_message(MANAGER_CHAT_ID, "\n".join(lines))
+        if lines:
+            tg_send_message(MANAGER_CHAT_ID, "\n".join(lines))
     finally:
         with queue_lock:
             batch_running = False
@@ -763,13 +782,16 @@ def album_flusher():
                         to_process.append({
                             "images": entry["images"],
                             "file_ids": entry.get("file_ids", []),
+                            "source_chat_id": entry.get("source_chat_id"),
+                            # Telegram applies a media-group reaction to its first message.
+                            "source_message_ids": entry.get("source_message_ids", [])[:1],
                             "caption": entry["caption"],
                         })
                         del pending_albums[gid]
                 albums_waiting = bool(pending_albums)
             for entry_data in to_process:
                 print(f"[album_flusher] альбом в очередь, фото: {len(entry_data['images'])}, подпись: {entry_data['caption']!r}", flush=True)
-                enqueue_invoice(entry_data["images"], entry_data["caption"], entry_data["file_ids"])
+                enqueue_invoice(entry_data["images"], entry_data["caption"], entry_data["file_ids"], entry_data["source_chat_id"], entry_data["source_message_ids"])
 
             batch = None
             with queue_lock:
@@ -856,13 +878,11 @@ def finalize_confirmed_invoice(chat_id, entry, chosen_summa):
         tg_send_message(chat_id, f"⚠️ Не удалось записать в таблицу: {e}{timeout_hint(e)}")
         return
 
-    tg_send_invoice_photos(chat_id, entry.get("file_ids"))
     if result.get("status") == "ok":
-        tg_send_message(
-            chat_id,
-            format_success_message(entry["postavshik"], entry["pokupatel"], entry["date"], chosen_summa, result),
-        )
+        for message_id in entry.get("source_message_ids", []):
+            tg_react_heart(entry.get("source_chat_id") or chat_id, message_id)
     else:
+        tg_send_invoice_photos(chat_id, entry.get("file_ids"))
         tg_send_message(chat_id, f"❌ Ошибка записи в таблицу: {result.get('message')}")
 
 
@@ -1300,10 +1320,11 @@ def webhook():
     if media_group_id:
         with albums_lock:
             entry = pending_albums.setdefault(
-                media_group_id, {"images": [], "file_ids": [], "caption": "", "ts": time.time()}
+                media_group_id, {"images": [], "file_ids": [], "source_chat_id": chat_id, "source_message_ids": [], "caption": "", "ts": time.time()}
             )
             entry["images"].append(img_b64)
             entry["file_ids"].append(file_id)
+            entry["source_message_ids"].append(msg["message_id"])
             if caption:
                 entry["caption"] = caption
             entry["ts"] = time.time()
@@ -1311,7 +1332,7 @@ def webhook():
         print(f"[webhook] фото добавлено в альбом {media_group_id}, всего в альбоме: {len(entry['images'])}", flush=True)
     else:
         print("[webhook] одиночное фото, кладу в очередь", flush=True)
-        enqueue_invoice([img_b64], caption, [file_id])
+        enqueue_invoice([img_b64], caption, [file_id], chat_id, [msg["message_id"]])
 
     return "ok"
 
