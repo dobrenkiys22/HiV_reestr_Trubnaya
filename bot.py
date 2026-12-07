@@ -319,7 +319,13 @@ def recognize_invoice(images_base64, caption=""):
                 print(f"[recognize_invoice] тело ответа при ошибке: {resp.text[:500]}", flush=True)
             resp.raise_for_status()
             data = resp.json()
-            text = data.get("output_text", "")
+            text = "".join(
+                item.get("text", "")
+                for output_item in data.get("output", [])
+                if output_item.get("type") == "message"
+                for item in output_item.get("content", [])
+                if item.get("type") == "output_text"
+            )
             print(f"[recognize_invoice] попытка {attempt}: сырой текст ответа модели: {text!r}", flush=True)
             if not text:
                 raise ValueError(f"Пустой ответ от ИИ (попытка {attempt}). Полный ответ API: {data}")
