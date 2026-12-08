@@ -11,7 +11,6 @@ from decimal import Decimal
 
 import openpyxl
 from flask import Flask, request
-from PIL import Image, ImageOps
 import requests
 
 app = Flask(__name__)
@@ -419,56 +418,6 @@ def request_invoice_json(content, instructions, output_schema, schema_name, mode
                 time.sleep(2)
                 continue
     raise last_error
-
-
-def normalize_invoice_photo(image_base64):
-    def encode_jpeg(image):
-        output = BytesIO()
-        image.convert("RGB").save(output, format="JPEG", quality=95, subsampling=0)
-        return base64.b64encode(output.getvalue()).decode("ascii")
-
-    with Image.open(BytesIO(base64.b64decode(image_base64))) as source:
-        orientation = source.getexif().get(274, 1)
-        image = ImageOps.exif_transpose(source)
-        corrected = encode_jpeg(image) if orientation in range(2, 9) else image_base64
-        preview = image.copy()
-        preview.thumbnail((560, 560))
-        comparison = Image.new("RGB", (1140, 1140), "white")
-        for index, degrees in enumerate((0, 90, 180, 270)):
-            candidate = preview.rotate(-degrees, expand=True)
-            left = (index % 2) * 570 + (570 - candidate.width) // 2
-            top = (index // 2) * 570 + (570 - candidate.height) // 2
-            comparison.paste(candidate, (left, top))
-        content = [{
-            "type": "input_image",
-            "image_url": f"data:image/jpeg;base64,{encode_jpeg(comparison)}",
-            "detail": "high",
-        }]
-        schema = {
-            "type": "object",
-            "properties": {"clockwise_degrees": {"type": "integer", "enum": [0, 90, 180, 270]}},
-            "required": ["clockwise_degrees"],
-            "additionalProperties": False,
-        }
-        try:
-            result = request_invoice_json(
-                content,
-                "На изображении четыре версии одного фото. Выбери версию, в которой "
-                "печатный текст накладной читается слева направо и шапка сверху. "
-                "Верхняя левая — 0, верхняя правая — 90, нижняя левая — 180, нижняя правая — 270. "
-                "Верни число выбранной позиции. Если ни одну определить нельзя, верни 0.",
-                schema,
-                "invoice_orientation",
-            )
-            degrees = result["clockwise_degrees"]
-            if degrees not in (0, 90, 180, 270):
-                raise ValueError("Недопустимый угол поворота.")
-        except Exception as e:
-            print(f"[normalize_invoice_photo] не удалось определить поворот: {type(e).__name__}", flush=True)
-            return corrected
-        if orientation in range(2, 9) or degrees:
-            print(f"[normalize_invoice_photo] EXIF={orientation}, поворот по часовой={degrees}°", flush=True)
-        return encode_jpeg(image.rotate(-degrees, expand=True)) if degrees else corrected
 
 
 def read_invoice_total(images, require_total_row=False):
@@ -966,11 +915,8 @@ def run_batch(batch):
         counts = {"ok": 0, "pending": 0, "error": 0, "skipped": 0}
         for item in batch:
             try:
-                images = item["images"]
-                if not caption_has_money_amount(item["caption"]):
-                    images = [normalize_invoice_photo(image) for image in images]
                 status = process_invoice(
-                    images, item["caption"], item["file_ids"],
+                    item["images"], item["caption"], item["file_ids"],
                     item.get("source_chat_id"), item.get("source_message_ids"),
                 )
             except Exception as e:

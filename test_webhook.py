@@ -1,11 +1,7 @@
-import base64
 import os
 import unittest
 from datetime import datetime
-from io import BytesIO
 from unittest.mock import patch
-
-from PIL import Image
 
 with patch.dict(os.environ, {
     "TELEGRAM_BOT_TOKEN": "test-token",
@@ -65,46 +61,14 @@ class AlbumInvoiceTests(unittest.TestCase):
             "source_message_ids": [123],
         }
         with (
-            patch.object(bot, "normalize_invoice_photo", side_effect=["upright-1", "upright-2"]),
             patch.object(bot, "process_invoice", return_value="ok") as process,
             patch.object(bot, "tg_send_message"),
         ):
             bot.run_batch([album])
 
         process.assert_called_once_with(
-            ["upright-1", "upright-2"], "Оптиком 07.12", ["file-1", "file-2"], -100123, [123]
+            ["page-1", "page-2"], "Оптиком 07.12", ["file-1", "file-2"], -100123, [123]
         )
-
-
-class InvoiceOrientationTests(unittest.TestCase):
-    def make_photo(self, orientation=1):
-        image = Image.new("RGB", (20, 40), "white")
-        image.paste("black", (0, 0, 20, 20))
-        exif = image.getexif()
-        exif[274] = orientation
-        output = BytesIO()
-        image.save(output, format="JPEG", exif=exif)
-        return base64.b64encode(output.getvalue()).decode("ascii")
-
-    def test_rotates_clockwise_before_recognition(self):
-        with patch.object(bot, "request_invoice_json", return_value={"clockwise_degrees": 90}):
-            corrected = bot.normalize_invoice_photo(self.make_photo())
-        with Image.open(BytesIO(base64.b64decode(corrected))) as image:
-            self.assertEqual(image.size, (40, 20))
-            self.assertLess(image.getpixel((34, 10))[0], 20)
-            self.assertGreater(image.getpixel((5, 10))[0], 235)
-
-    def test_applies_exif_even_if_orientation_request_fails(self):
-        with patch.object(bot, "request_invoice_json", side_effect=ValueError):
-            corrected = bot.normalize_invoice_photo(self.make_photo(orientation=6))
-        with Image.open(BytesIO(base64.b64decode(corrected))) as image:
-            self.assertEqual(image.size, (40, 20))
-            self.assertNotIn(274, image.getexif())
-
-    def test_keeps_original_when_no_rotation_is_needed(self):
-        photo = self.make_photo()
-        with patch.object(bot, "request_invoice_json", return_value={"clockwise_degrees": 0}):
-            self.assertEqual(bot.normalize_invoice_photo(photo), photo)
 
 
 class InvoiceValidationTests(unittest.TestCase):
