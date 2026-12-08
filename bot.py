@@ -396,33 +396,46 @@ def request_invoice_json(content, instructions, output_schema, schema_name):
 
 
 def group_invoice_pages(images):
-    content = []
-    for index, image in enumerate(images, start=1):
-        content.extend([
-            {"type": "input_text", "text": f"Фото {index}"},
-            {"type": "input_image", "image_url": f"data:image/jpeg;base64,{image}", "detail": "high"},
-        ])
     instructions = (
-        "Распредели пронумерованные фото по бумажным накладным. "
-        "Смотри на номер УПД или накладной в шапке, признаки продолжения таблицы и номера страниц. "
-        "Разные номера документов означают разные накладные даже при одном поставщике и дате. "
-        "Одинаковый поставщик или дата сами по себе не доказывают, что страницы относятся к одному документу. "
-        "Верни группы номеров фото, начиная с 1. Каждое фото должно входить ровно в одну группу. "
-        "Если принадлежность страницы нельзя надёжно определить, верни groups: []. "
-        "Не извлекай суммы."
+        "Определи тип страницы одной накладной. Мысленно поверни фото, если оно боком. "
+        "Найди номер УПД, счёта-фактуры или накладной в шапке рядом с датой. "
+        "Перепиши его посимвольно в number, включая ведущие нули. Не используй ИНН, номер договора или QR-код. "
+        "Если это начало документа с шапкой и номером, верни first. "
+        "Верни continuation только при явных признаках продолжения, например номер страницы больше 1 "
+        "или таблица, начатая на предыдущем листе. Если виден номер документа, заполни number и здесь. "
+        "Если номер не читается, оставь его пустым. Если тип страницы неясен, верни unknown."
     )
     schema = {
         "type": "object",
-        "properties": {"groups": {"type": "array", "items": {"type": "array", "items": {"type": "integer"}}}},
-        "required": ["groups"],
+        "properties": {
+            "kind": {"type": "string", "enum": ["first", "continuation", "unknown"]},
+            "number": {"type": "string"},
+        },
+        "required": ["kind", "number"],
         "additionalProperties": False,
     }
-    groups = request_invoice_json(content, instructions, schema, "invoice_page_groups")["groups"]
-    if not groups or any(not group for group in groups):
-        raise ValueError("Не удалось определить, какие фото относятся к одной накладной.")
-    if sorted(index for group in groups for index in group) != list(range(1, len(images) + 1)):
-        raise ValueError("Распределение фото по накладным неполное или содержит повторы.")
-    return sorted(sorted(group) for group in groups)
+    pages = []
+    for image in images:
+        content = [{"type": "input_image", "image_url": f"data:image/jpeg;base64,{image}", "detail": "high"}]
+        pages.append(request_invoice_json(content, instructions, schema, "invoice_page"))
+
+    groups = {}
+    first_page_count = sum(page["kind"] == "first" for page in pages)
+    current_number = None
+    for index, page in enumerate(pages, start=1):
+        number = re.sub(r"\s+", "", page["number"]).upper()
+        kind = page["kind"]
+        if kind == "first" and number and number not in groups:
+            groups[number] = [index]
+            current_number = number
+        elif kind == "continuation" and number in groups:
+            groups[number].append(index)
+            current_number = number
+        elif kind == "continuation" and not number and current_number and first_page_count == 1:
+            groups[current_number].append(index)
+        else:
+            raise ValueError(f"Не удалось однозначно определить накладную для фото {index}.")
+    return list(groups.values())
 
 
 def timeout_hint(e):

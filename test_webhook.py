@@ -66,7 +66,10 @@ class AlbumInvoiceTests(unittest.TestCase):
             for amount in (14880, 7680)
         ]
         with (
-            patch.object(bot, "request_invoice_json", return_value={"groups": [[1], [2]]}),
+            patch.object(bot, "request_invoice_json", side_effect=[
+                {"kind": "first", "number": "001"},
+                {"kind": "first", "number": "002"},
+            ]) as inspect_page,
             patch.object(bot, "recognize_invoice", side_effect=invoices) as recognize,
             patch.object(bot, "write_to_sheet", return_value={"status": "ok"}) as write,
             patch.object(bot, "tg_send_message"),
@@ -74,6 +77,10 @@ class AlbumInvoiceTests(unittest.TestCase):
         ):
             bot.run_batch([self.album])
 
+        self.assertEqual(
+            [call.args[0][0]["image_url"] for call in inspect_page.call_args_list],
+            ["data:image/jpeg;base64,photo-1", "data:image/jpeg;base64,photo-2"],
+        )
         self.assertEqual([call.args for call in recognize.call_args_list], [
             (["photo-1"], ""), (["photo-2"], ""),
         ])
@@ -81,14 +88,25 @@ class AlbumInvoiceTests(unittest.TestCase):
         react.assert_called_once_with(-100123, 123)
 
     def test_pages_of_one_invoice_stay_together(self):
-        with patch.object(bot, "request_invoice_json", return_value={"groups": [[2, 1]]}):
+        with patch.object(bot, "request_invoice_json", side_effect=[
+            {"kind": "first", "number": "001"},
+            {"kind": "continuation", "number": ""},
+        ]):
             self.assertEqual(bot.split_album_invoices(self.album), [self.album])
 
     def test_ambiguous_or_invalid_grouping_does_not_write(self):
-        for groups in ([], [[1], [1]], [[1]]):
+        for second_page in (
+            {"kind": "unknown", "number": ""},
+            {"kind": "first", "number": "001"},
+            {"kind": "first", "number": ""},
+            {"kind": "continuation", "number": "002"},
+        ):
             with (
-                self.subTest(groups=groups),
-                patch.object(bot, "request_invoice_json", return_value={"groups": groups}),
+                self.subTest(second_page=second_page),
+                patch.object(bot, "request_invoice_json", side_effect=[
+                    {"kind": "first", "number": "001"},
+                    second_page,
+                ]),
                 patch.object(bot, "write_to_sheet") as write,
                 patch.object(bot, "tg_send_message"),
                 patch.object(bot, "tg_send_invoice_photos") as send_photos,
