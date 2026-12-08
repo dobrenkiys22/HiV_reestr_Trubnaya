@@ -456,7 +456,7 @@ def normalize_invoice_photo(image_base64):
         return encode_jpeg(image.rotate(-degrees, expand=True)) if degrees else corrected
 
 
-def read_invoice_total(images):
+def read_invoice_total(images, require_total_row=False):
     content = [
         {"type": "input_image", "image_url": f"data:image/jpeg;base64,{image}", "detail": "high"}
         for image in images
@@ -476,7 +476,29 @@ def read_invoice_total(images):
         "Если виден только промежуточный итог, строка не читается или общий итог неоднозначен, верни null. "
         "Не вычисляй сумму и не используй значения из строк товаров."
     )
-    return request_invoice_json(content, instructions, schema, "invoice_total", model=OPENAI_TOTALS_MODEL)["total"]
+    if not require_total_row:
+        return request_invoice_json(content, instructions, schema, "invoice_total", model=OPENAI_TOTALS_MODEL)["total"]
+
+    schema["properties"].update({
+        "row_label": {"type": "string"},
+        "net": {"type": ["number", "null"]},
+        "tax": {"type": ["number", "null"]},
+    })
+    schema["required"].extend(["row_label", "net", "tax"])
+    instructions += (
+        " Это последний лист УПД МИЛАРИ. Перепиши точную надпись 'Всего к оплате' "
+        "в row_label и три числа из этой же строки таблицы: колонки 5 (net), 8 (tax), 9 (total). "
+        "Таблица ставок и сумм НДС под строкой итога не является источником ни для одного поля. "
+        "Если хоть одно число или надпись не читаются, верни пустой row_label и null в числах."
+    )
+    row = request_invoice_json(content, instructions, schema, "invoice_total_row", model=OPENAI_TOTALS_MODEL)
+    if " ".join(row["row_label"].lower().split()).rstrip(":") != "всего к оплате":
+        return None
+    amounts = [row[field] for field in ("net", "tax", "total")]
+    if any(value is None for value in amounts):
+        return None
+    net, tax, gross = (Decimal(str(value)) for value in amounts)
+    return row["total"] if net + tax == gross else None
 
 
 def timeout_hint(e):
@@ -795,6 +817,7 @@ def process_invoice(
             explanation = f"Сумма без НДС ({net}) плюс НДС ({tax}) не совпадает с прочитанным итогом ({gross})."
             parsed["kommentarii"] = " ".join(filter(None, [parsed.get("kommentarii"), explanation]))
 
+    cap_name = supplier_from_caption(caption)
     if gross is not None and not parsed.get("summa_candidates"):
         try:
             verified_total = read_invoice_total(images_base64)
@@ -802,7 +825,19 @@ def process_invoice(
             print(f"[process_invoice] не удалось перепроверить итог: {type(e).__name__}", flush=True)
             verified_total = None
         print(f"[process_invoice] проверка итога: первый={gross}, повторный={verified_total}", flush=True)
-        if verified_total is None or Decimal(str(verified_total)) != Decimal(str(gross)):
+        milari = re.search(r"\bмилари\b", cap_name or parsed.get("postavshik") or "", re.I)
+        confirmed_on_last_page = False
+        if verified_total is not None and verified_total != gross and milari and len(images_base64) > 1:
+            try:
+                last_page_total = read_invoice_total(images_base64[-1:], require_total_row=True)
+            except Exception as e:
+                print(f"[process_invoice] не удалось сверить последний лист МИЛАРИ: {type(e).__name__}", flush=True)
+            else:
+                confirmed_on_last_page = last_page_total == verified_total
+                print(f"[process_invoice] итог на последнем листе МИЛАРИ: {last_page_total}", flush=True)
+        if confirmed_on_last_page:
+            parsed["summa"] = verified_total
+        elif verified_total is None or verified_total != gross:
             parsed["summa_candidates"] = [gross] if verified_total is None else [gross, verified_total]
             explanation = (
                 "При повторном чтении не удалось подтвердить итоговую сумму."
@@ -811,7 +846,6 @@ def process_invoice(
             )
             parsed["kommentarii"] = " ".join(filter(None, [parsed.get("kommentarii"), explanation]))
 
-    cap_name = supplier_from_caption(caption)
     if cap_name:
         print(f"[process_invoice] поставщик взят из подписи: {cap_name!r} (ИИ прочитал: {parsed.get('postavshik')!r})", flush=True)
         parsed["postavshik"] = cap_name

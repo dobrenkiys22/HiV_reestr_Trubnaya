@@ -165,3 +165,26 @@ class InvoiceValidationTests(unittest.TestCase):
             self.assertEqual(bot.process_invoice(["photo"]), "pending")
         write.assert_not_called()
         self.assertEqual(confirm.call_args.args[0]["summa_candidates"], [19997.04, 18184.09])
+
+    def test_milari_disagreement_uses_confirmed_row_on_last_page(self):
+        parsed = {
+            "postavshik": "Милари", "date": datetime.now().strftime("%d.%m.%Y"),
+            "summa_bez_naloga": 180658.87, "summa_naloga": 1865.89, "summa": 182524.76,
+        }
+        with (
+            patch.object(bot, "recognize_invoice", return_value=parsed),
+            patch.object(bot, "request_invoice_json", side_effect=[
+                {"total": 21074.10},
+                {"row_label": "Всего к оплате", "net": 19109.15, "tax": 1964.95, "total": 21074.10},
+            ]) as request,
+            patch.object(bot, "write_to_sheet", return_value={"status": "ok"}) as write,
+        ):
+            self.assertEqual(bot.process_invoice(["page1", "page2"]), "ok")
+        self.assertEqual(write.call_args.args[2], 21074.10)
+        self.assertEqual(len(request.call_args.args[0]), 1)
+        self.assertTrue(request.call_args.args[0][0]["image_url"].endswith(",page2"))
+
+    def test_milari_row_with_tax_from_breakdown_is_rejected(self):
+        row = {"row_label": "Всего к оплате", "net": 19109.15, "tax": 1865.89, "total": 21074.10}
+        with patch.object(bot, "request_invoice_json", return_value=row):
+            self.assertIsNone(bot.read_invoice_total(["page2"], require_total_row=True))
