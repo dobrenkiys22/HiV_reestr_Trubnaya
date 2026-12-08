@@ -251,8 +251,8 @@ SYSTEM_PROMPT = (
     "никакого расхождения нет, оставляй postavshik_candidates пустым списком []. "
     "НЕ используй postavshik_candidates просто из общей неуверенности в качестве скана — "
     "только когда подпись и фото называют явно РАЗНЫХ поставщиков. "
-    "Для ДАТЫ применяй похожую логику: если на фото дата нечитаема — ориентируйся на дату из "
-    "подписи. Если подписи нет вообще — ориентируйся только на фото, это нормальная ситуация. "
+    "Для ДАТЫ ориентируйся на дату из подписи бармена, если она указана. "
+    "Если даты в подписи нет, прочитай дату с фото. "
     "ПРАВИЛО ПОИСКА СУММЫ: найди общую итоговую строку под товарными позициями. "
     "Она может называться 'Всего к оплате', 'Итого', 'Всего:' или 'Всего'. "
     "Название часто стоит слева, а суммы той же строки — далеко справа. "
@@ -602,7 +602,9 @@ def proceed_after_supplier_chosen(chat_id, entry, chosen_postavshik):
 
 CHEESE_SUPPLIER_NAME = "Амоев"
 CHEESE_CAPTION_RE = re.compile(r"^\s*сыр(?:ы|а|ов)?(?=\s|$|[^а-яёА-ЯЁ])", re.IGNORECASE)
-CHEESE_DATE_RE = re.compile(r"(\d{1,2})[.\/](\d{1,2})(?:[.\/](\d{2,4}))?")
+CAPTION_DATE_RE = re.compile(
+    r"(?<!\d)(\d{1,2})\s*[./-]\s*(\d{1,2})(?:\s*[./-]\s*(?:\d{4}|\d{2}))?(?!\d)"
+)
 
 # Команда менеджера на создание нового поставщика: "Новый поставщик: Название",
 # "новый поставщик Название", "нового поставщика: Название" и т.п.
@@ -627,25 +629,17 @@ def is_cheese_invoice_caption(caption):
 
 
 def extract_date_from_caption(caption):
-    """Достаёт дату вида ДД.ММ или ДД.ММ.ГГГГ из подписи бармена (например 'Сыр 30.06').
-    Если год не указан — берёт текущий год. Возвращает строку 'ДД.MM.ГГГГ' или None."""
-    m = CHEESE_DATE_RE.search(caption or "")
-    if not m:
+    """Берёт день и месяц из подписи, а год — из рабочего листа или текущей даты."""
+    dates = {(int(day), int(month)) for day, month in CAPTION_DATE_RE.findall(caption or "")}
+    if len(dates) != 1:
         return None
-    day, month, year = m.group(1), m.group(2), m.group(3)
+    day, month = dates.pop()
+    sheet_year = re.search(r"(?<!\d)(20\d{2})(?!\d)", SHEET_NAME)
+    year = int(sheet_year.group(1)) if sheet_year else datetime.now().year
     try:
-        day_i, month_i = int(day), int(month)
+        return datetime(year, month, day).strftime("%d.%m.%Y")
     except ValueError:
         return None
-    if not (1 <= day_i <= 31 and 1 <= month_i <= 12):
-        return None
-    if year:
-        year_i = int(year)
-        if year_i < 100:
-            year_i += 2000
-    else:
-        year_i = datetime.now().year
-    return f"{day_i:02d}.{month_i:02d}.{year_i}"
 
 
 def process_cheese_invoice(images_base64, caption, file_ids=None, source_chat_id=None, source_message_ids=None):
@@ -700,9 +694,6 @@ def process_cheese_invoice(images_base64, caption, file_ids=None, source_chat_id
     return "ok"
 
 
-CAPTION_DATE_RE = re.compile(r"\d{1,2}\s*[./-]\s*\d{1,2}(?:\s*[./-]\s*\d{2,4})?")
-
-
 def supplier_from_caption(caption):
     """Название поставщика из подписи бармена («Лью 23.09» → «Лью»). Подпись — приоритетный
     источник: бармены подписывают верно, а печатный текст ИИ может прочитать с ошибкой.
@@ -738,6 +729,9 @@ def process_invoice(images_base64, caption="", file_ids=None, source_chat_id=Non
         tg_send_message(MANAGER_CHAT_ID, f"⚠️ Не удалось распознать накладную.\nОшибка: {e}")
         return "error"
 
+    caption_date = extract_date_from_caption(caption)
+    if caption_date:
+        parsed["date"] = caption_date
     try:
         invoice_date = datetime.strptime(parsed.get("date") or "", "%d.%m.%Y").date()
     except ValueError:
@@ -746,7 +740,7 @@ def process_invoice(images_base64, caption="", file_ids=None, source_chat_id=Non
     allowed_years = {today.year}
     if today.month == 1:
         allowed_years.add(today.year - 1)
-    if invoice_date is None or invoice_date.year not in allowed_years:
+    if not caption_date and (invoice_date is None or invoice_date.year not in allowed_years):
         print("[process_invoice] запись остановлена: дата требует проверки", flush=True)
         tg_send_invoice_photos(MANAGER_CHAT_ID, file_ids)
         tg_send_message(
@@ -870,12 +864,13 @@ def split_album_invoices(item):
     groups = group_invoice_pages(images)
     if len(groups) == 1:
         return [item]
+    caption_date = extract_date_from_caption(item["caption"])
     return [
         {
             **item,
             "images": [images[index - 1] for index in group],
             "file_ids": [item["file_ids"][index - 1] for index in group],
-            "caption": "",
+            "caption": caption_date[:5] if caption_date else "",
             "source_message_ids": [],
         }
         for group in groups

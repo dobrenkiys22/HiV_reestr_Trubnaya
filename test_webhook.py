@@ -67,6 +67,7 @@ class AlbumInvoiceTests(unittest.TestCase):
             for amount in (14880, 7680)
         ]
         with (
+            patch.object(bot, "SHEET_NAME", "Декабрь 2026"),
             patch.object(bot, "request_invoice_json", side_effect=[
                 {"kind": "first", "number": "001"},
                 {"kind": "first", "number": "002"},
@@ -83,9 +84,10 @@ class AlbumInvoiceTests(unittest.TestCase):
             ["data:image/jpeg;base64,photo-1", "data:image/jpeg;base64,photo-2"],
         )
         self.assertEqual([call.args for call in recognize.call_args_list], [
-            (["photo-1"], ""), (["photo-2"], ""),
+            (["photo-1"], "07.12"), (["photo-2"], "07.12"),
         ])
         self.assertEqual([call.args[2] for call in write.call_args_list], [14880, 7680])
+        self.assertEqual([call.args[1] for call in write.call_args_list], ["07.12.2026", "07.12.2026"])
         react.assert_called_once_with(-100123, 123)
 
     def test_pages_of_one_invoice_stay_together(self):
@@ -118,6 +120,18 @@ class AlbumInvoiceTests(unittest.TestCase):
 
 
 class InvoiceValidationTests(unittest.TestCase):
+    def test_caption_date_overrides_missing_or_wrong_date_from_photo(self):
+        for photo_date in ("", "23.06.2023"):
+            parsed = {"postavshik": "Оптиком", "date": photo_date, "summa": 18184.09}
+            with (
+                self.subTest(photo_date=photo_date),
+                patch.object(bot, "SHEET_NAME", "Декабрь 2026"),
+                patch.object(bot, "recognize_invoice", return_value=parsed),
+                patch.object(bot, "write_to_sheet", return_value={"status": "ok"}) as write,
+            ):
+                self.assertEqual(bot.process_invoice(["photo"], "Оптиком 7.12"), "ok")
+                write.assert_called_once_with("Оптиком", "07.12.2026", 18184.09, "")
+
     def test_old_year_blocks_write_even_with_high_confidence(self):
         parsed = {
             "postavshik": "Оптиком", "date": "07.12.2020",
