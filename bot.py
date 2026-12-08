@@ -479,49 +479,6 @@ def read_invoice_total(images):
     return request_invoice_json(content, instructions, schema, "invoice_total", model=OPENAI_TOTALS_MODEL)["total"]
 
 
-def group_invoice_pages(images):
-    instructions = (
-        "Определи тип страницы одной накладной. Мысленно поверни фото, если оно боком. "
-        "Найди номер УПД, счёта-фактуры или накладной в шапке рядом с датой. "
-        "Перепиши его посимвольно в number, включая ведущие нули. Не используй ИНН, номер договора или QR-код. "
-        "Если это начало документа с шапкой и номером, верни first. "
-        "Верни continuation только при явных признаках продолжения, например номер страницы больше 1 "
-        "или таблица, начатая на предыдущем листе. Если виден номер документа, заполни number и здесь. "
-        "Если номер не читается, оставь его пустым. Если тип страницы неясен, верни unknown."
-    )
-    schema = {
-        "type": "object",
-        "properties": {
-            "kind": {"type": "string", "enum": ["first", "continuation", "unknown"]},
-            "number": {"type": "string"},
-        },
-        "required": ["kind", "number"],
-        "additionalProperties": False,
-    }
-    pages = []
-    for image in images:
-        content = [{"type": "input_image", "image_url": f"data:image/jpeg;base64,{image}", "detail": "high"}]
-        pages.append(request_invoice_json(content, instructions, schema, "invoice_page"))
-
-    groups = {}
-    first_page_count = sum(page["kind"] == "first" for page in pages)
-    current_number = None
-    for index, page in enumerate(pages, start=1):
-        number = re.sub(r"\s+", "", page["number"]).upper()
-        kind = page["kind"]
-        if kind == "first" and number and number not in groups:
-            groups[number] = [index]
-            current_number = number
-        elif kind == "continuation" and number in groups:
-            groups[number].append(index)
-            current_number = number
-        elif kind == "continuation" and not number and current_number and first_page_count == 1:
-            groups[current_number].append(index)
-        else:
-            raise ValueError(f"Не удалось однозначно определить накладную для фото {index}.")
-    return list(groups.values())
-
-
 def timeout_hint(e):
     """Если ошибка записи — именно тайм-аут (а не отказ Apps Script), операция могла
     всё же выполниться на стороне Google — HTTP-клиент просто не дождался ответа."""
@@ -785,7 +742,6 @@ def supplier_from_caption(caption):
 
 def process_invoice(
     images_base64, caption="", file_ids=None, source_chat_id=None, source_message_ids=None,
-    album_supplier_hint=None,
 ):
     print(f"[process_invoice] старт, фото в накладной: {len(images_base64)}, подпись: {caption!r}", flush=True)
 
@@ -860,14 +816,6 @@ def process_invoice(
         print(f"[process_invoice] поставщик взят из подписи: {cap_name!r} (ИИ прочитал: {parsed.get('postavshik')!r})", flush=True)
         parsed["postavshik"] = cap_name
         parsed["postavshik_candidates"] = []
-
-    if album_supplier_hint:
-        recognized = parsed.get("postavshik") or ""
-        company_form = r"\b(?:публичное акционерное общество|акционерное общество|общество с ограниченной ответственностью|пао|оао|зао|ао|ооо|ип)\b"
-        normalize = lambda name: re.sub(r"[^\w]+", "", re.sub(company_form, "", name.lower()))
-        if normalize(recognized) != normalize(album_supplier_hint):
-            names = [album_supplier_hint, recognized, *(parsed.get("postavshik_candidates") or [])]
-            parsed["postavshik_candidates"] = list(dict.fromkeys(name for name in names if name))
 
     supplier_candidates = [c for c in (parsed.get("postavshik_candidates") or []) if c]
     if supplier_candidates:
@@ -959,28 +907,6 @@ def _plural_nakl(n):
     return "накладных"
 
 
-def split_album_invoices(item):
-    images = item["images"]
-    if len(images) < 2 or caption_has_money_amount(item["caption"]):
-        return [item]
-    groups = group_invoice_pages(images)
-    if len(groups) == 1:
-        return [item]
-    caption_date = extract_date_from_caption(item["caption"])
-    supplier_hint = supplier_from_caption(item["caption"])
-    return [
-        {
-            **item,
-            "images": [images[index - 1] for index in group],
-            "file_ids": [item["file_ids"][index - 1] for index in group],
-            "caption": caption_date[:5] if caption_date else "",
-            "album_supplier_hint": supplier_hint,
-            "source_message_ids": [],
-        }
-        for group in groups
-    ]
-
-
 def run_batch(batch):
     global batch_running
     try:
@@ -988,32 +914,19 @@ def run_batch(batch):
         counts = {"ok": 0, "pending": 0, "error": 0, "skipped": 0}
         for item in batch:
             try:
+                images = item["images"]
                 if not caption_has_money_amount(item["caption"]):
-                    item = {**item, "images": [normalize_invoice_photo(image) for image in item["images"]]}
-                invoices = split_album_invoices(item)
+                    images = [normalize_invoice_photo(image) for image in images]
+                status = process_invoice(
+                    images, item["caption"], item["file_ids"],
+                    item.get("source_chat_id"), item.get("source_message_ids"),
+                )
             except Exception as e:
-                print(f"[run_batch] ОШИБКА разделения альбома: {repr(e)}", flush=True)
-                counts["error"] += 1
+                print(f"[run_batch] ОШИБКА обработки накладной: {e!r}", flush=True)
                 tg_send_invoice_photos(MANAGER_CHAT_ID, item["file_ids"])
-                tg_send_message(MANAGER_CHAT_ID, "⚠️ Не удалось разделить альбом. Пришлите каждую накладную отдельным сообщением или альбомом.")
-                continue
-            statuses = []
-            for invoice in invoices:
-                try:
-                    status = process_invoice(
-                        invoice["images"], invoice["caption"], invoice["file_ids"],
-                        invoice.get("source_chat_id"), invoice.get("source_message_ids"),
-                        album_supplier_hint=invoice.get("album_supplier_hint"),
-                    )
-                except Exception as e:
-                    print(f"[run_batch] ОШИБКА обработки накладной: {repr(e)}", flush=True)
-                    tg_send_message(MANAGER_CHAT_ID, f"⚠️ Ошибка при обработке накладной: {e}")
-                    status = "error"
-                statuses.append(status)
-                counts[status if status in counts else "error"] += 1
-            if len(invoices) > 1 and all(status == "ok" for status in statuses):
-                for message_id in item.get("source_message_ids") or []:
-                    tg_react_heart(item.get("source_chat_id") or MANAGER_CHAT_ID, message_id)
+                tg_send_message(MANAGER_CHAT_ID, "⚠️ Не удалось обработать накладную.")
+                status = "error"
+            counts[status if status in counts else "error"] += 1
         tg_send_message(
             MANAGER_CHAT_ID,
             "🏁 Разбор закончен.\n"

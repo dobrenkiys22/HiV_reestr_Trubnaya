@@ -56,74 +56,24 @@ class WebhookTests(unittest.TestCase):
 
 
 class AlbumInvoiceTests(unittest.TestCase):
-    def setUp(self):
-        self.album = {
-            "images": ["photo-1", "photo-2"],
-            "caption": "Альфа Трейд 07.12",
+    def test_album_is_processed_as_one_invoice(self):
+        album = {
+            "images": ["page-1", "page-2"],
+            "caption": "Оптиком 07.12",
             "file_ids": ["file-1", "file-2"],
             "source_chat_id": -100123,
             "source_message_ids": [123],
         }
-
-    def test_two_invoices_are_written_separately(self):
-        invoices = [
-            {"postavshik": "Альфа Трейд", "date": datetime.now().strftime("%d.%m.%Y"), "summa": amount}
-            for amount in (14880, 7680)
-        ]
         with (
-            patch.object(bot, "SHEET_NAME", "Декабрь 2026"),
-            patch.object(bot, "normalize_invoice_photo", side_effect=lambda image: image),
-            patch.object(bot, "request_invoice_json", side_effect=[
-                {"kind": "first", "number": "001"},
-                {"kind": "first", "number": "002"},
-            ]) as inspect_page,
-            patch.object(bot, "recognize_invoice", side_effect=invoices) as recognize,
-            patch.object(bot, "read_invoice_total", side_effect=[14880, 7680]),
-            patch.object(bot, "write_to_sheet", return_value={"status": "ok"}) as write,
+            patch.object(bot, "normalize_invoice_photo", side_effect=["upright-1", "upright-2"]),
+            patch.object(bot, "process_invoice", return_value="ok") as process,
             patch.object(bot, "tg_send_message"),
-            patch.object(bot, "tg_react_heart") as react,
         ):
-            bot.run_batch([self.album])
+            bot.run_batch([album])
 
-        self.assertEqual(
-            [call.args[0][0]["image_url"] for call in inspect_page.call_args_list],
-            ["data:image/jpeg;base64,photo-1", "data:image/jpeg;base64,photo-2"],
+        process.assert_called_once_with(
+            ["upright-1", "upright-2"], "Оптиком 07.12", ["file-1", "file-2"], -100123, [123]
         )
-        self.assertEqual([call.args for call in recognize.call_args_list], [
-            (["photo-1"], "07.12"), (["photo-2"], "07.12"),
-        ])
-        self.assertEqual([call.args[2] for call in write.call_args_list], [14880, 7680])
-        self.assertEqual([call.args[1] for call in write.call_args_list], ["07.12.2026", "07.12.2026"])
-        react.assert_called_once_with(-100123, 123)
-
-    def test_pages_of_one_invoice_stay_together(self):
-        with patch.object(bot, "request_invoice_json", side_effect=[
-            {"kind": "first", "number": "001"},
-            {"kind": "continuation", "number": ""},
-        ]):
-            self.assertEqual(bot.split_album_invoices(self.album), [self.album])
-
-    def test_ambiguous_or_invalid_grouping_does_not_write(self):
-        for second_page in (
-            {"kind": "unknown", "number": ""},
-            {"kind": "first", "number": "001"},
-            {"kind": "first", "number": ""},
-            {"kind": "continuation", "number": "002"},
-        ):
-            with (
-                self.subTest(second_page=second_page),
-                patch.object(bot, "normalize_invoice_photo", side_effect=lambda image: image),
-                patch.object(bot, "request_invoice_json", side_effect=[
-                    {"kind": "first", "number": "001"},
-                    second_page,
-                ]),
-                patch.object(bot, "write_to_sheet") as write,
-                patch.object(bot, "tg_send_message"),
-                patch.object(bot, "tg_send_invoice_photos") as send_photos,
-            ):
-                bot.run_batch([self.album])
-                write.assert_not_called()
-                send_photos.assert_called_once_with("42", ["file-1", "file-2"])
 
 
 class InvoiceOrientationTests(unittest.TestCase):
@@ -215,18 +165,3 @@ class InvoiceValidationTests(unittest.TestCase):
             self.assertEqual(bot.process_invoice(["photo"]), "pending")
         write.assert_not_called()
         self.assertEqual(confirm.call_args.args[0]["summa_candidates"], [19997.04, 18184.09])
-
-    def test_album_supplier_hint_requires_confirmation_on_mismatch(self):
-        parsed = {
-            "postavshik": "ООО Легион", "date": datetime.now().strftime("%d.%m.%Y"),
-            "summa": 169068.63,
-        }
-        with (
-            patch.object(bot, "recognize_invoice", return_value=parsed),
-            patch.object(bot, "read_invoice_total", return_value=169068.63),
-            patch.object(bot, "write_to_sheet") as write,
-            patch.object(bot, "ask_for_supplier_confirmation") as confirm,
-        ):
-            self.assertEqual(bot.process_invoice(["photo"], album_supplier_hint="Оптиком"), "pending")
-        write.assert_not_called()
-        self.assertEqual(confirm.call_args.args[0]["postavshik_candidates"], ["Оптиком", "ООО Легион"])
