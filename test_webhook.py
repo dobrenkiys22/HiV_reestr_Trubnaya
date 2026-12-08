@@ -78,6 +78,7 @@ class AlbumInvoiceTests(unittest.TestCase):
                 {"kind": "first", "number": "002"},
             ]) as inspect_page,
             patch.object(bot, "recognize_invoice", side_effect=invoices) as recognize,
+            patch.object(bot, "read_invoice_total", side_effect=[14880, 7680]),
             patch.object(bot, "write_to_sheet", return_value={"status": "ok"}) as write,
             patch.object(bot, "tg_send_message"),
             patch.object(bot, "tg_react_heart") as react,
@@ -164,6 +165,7 @@ class InvoiceValidationTests(unittest.TestCase):
                 self.subTest(photo_date=photo_date),
                 patch.object(bot, "SHEET_NAME", "Декабрь 2026"),
                 patch.object(bot, "recognize_invoice", return_value=parsed),
+                patch.object(bot, "read_invoice_total", return_value=18184.09),
                 patch.object(bot, "write_to_sheet", return_value={"status": "ok"}) as write,
             ):
                 self.assertEqual(bot.process_invoice(["photo"], "Оптиком 7.12"), "ok")
@@ -198,3 +200,33 @@ class InvoiceValidationTests(unittest.TestCase):
             self.assertEqual(bot.process_invoice(["photo"]), "pending")
         write.assert_not_called()
         self.assertEqual(confirm.call_args.args[0]["summa_candidates"], [17725.53])
+
+    def test_second_read_catches_plausible_but_wrong_total(self):
+        parsed = {
+            "postavshik": "АО Оптиком", "date": datetime.now().strftime("%d.%m.%Y"),
+            "summa_bez_naloga": 16664.20, "summa_naloga": 3332.84, "summa": 19997.04,
+        }
+        with (
+            patch.object(bot, "recognize_invoice", return_value=parsed),
+            patch.object(bot, "read_invoice_total", return_value=18184.09),
+            patch.object(bot, "write_to_sheet") as write,
+            patch.object(bot, "ask_for_sum_confirmation") as confirm,
+        ):
+            self.assertEqual(bot.process_invoice(["photo"]), "pending")
+        write.assert_not_called()
+        self.assertEqual(confirm.call_args.args[0]["summa_candidates"], [19997.04, 18184.09])
+
+    def test_album_supplier_hint_requires_confirmation_on_mismatch(self):
+        parsed = {
+            "postavshik": "ООО Легион", "date": datetime.now().strftime("%d.%m.%Y"),
+            "summa": 169068.63,
+        }
+        with (
+            patch.object(bot, "recognize_invoice", return_value=parsed),
+            patch.object(bot, "read_invoice_total", return_value=169068.63),
+            patch.object(bot, "write_to_sheet") as write,
+            patch.object(bot, "ask_for_supplier_confirmation") as confirm,
+        ):
+            self.assertEqual(bot.process_invoice(["photo"], album_supplier_hint="Оптиком"), "pending")
+        write.assert_not_called()
+        self.assertEqual(confirm.call_args.args[0]["postavshik_candidates"], ["Оптиком", "ООО Легион"])

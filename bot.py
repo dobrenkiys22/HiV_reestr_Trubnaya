@@ -19,6 +19,7 @@ app = Flask(__name__)
 TELEGRAM_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 OPENAI_API_KEY = os.environ["OPENAI_API_KEY"]
 OPENAI_MODEL = os.environ.get("OPENAI_MODEL", "gpt-4.1")
+OPENAI_TOTALS_MODEL = os.environ.get("OPENAI_TOTALS_MODEL", "gpt-5.4-mini-2026-03-17")
 APPS_SCRIPT_URL = os.environ["APPS_SCRIPT_URL"]
 MANAGER_CHAT_ID = os.environ["MANAGER_CHAT_ID"]
 SOURCE_GROUP_CHAT_ID = os.environ.get("SOURCE_GROUP_CHAT_ID", "").strip()
@@ -361,7 +362,7 @@ def recognize_invoice(images_base64, caption=""):
     return request_invoice_json(content, SYSTEM_PROMPT, output_schema, "invoice")
 
 
-def request_invoice_json(content, instructions, output_schema, schema_name):
+def request_invoice_json(content, instructions, output_schema, schema_name, model=None):
     last_error = None
     for attempt in range(1, 3):  # одна попытка + один автоповтор
         try:
@@ -372,7 +373,7 @@ def request_invoice_json(content, instructions, output_schema, schema_name):
                     "content-type": "application/json",
                 },
                 json={
-                    "model": OPENAI_MODEL,
+                    "model": model or OPENAI_MODEL,
                     "max_output_tokens": 1000,
                     "instructions": instructions,
                     "input": [{"role": "user", "content": content}],
@@ -416,10 +417,16 @@ def normalize_invoice_photo(image_base64):
         image = ImageOps.exif_transpose(source)
         corrected = encode_jpeg(image) if orientation in range(2, 9) else image_base64
         preview = image.copy()
-        preview.thumbnail((768, 768))
+        preview.thumbnail((560, 560))
+        comparison = Image.new("RGB", (1140, 1140), "white")
+        for index, degrees in enumerate((0, 90, 180, 270)):
+            candidate = preview.rotate(-degrees, expand=True)
+            left = (index % 2) * 570 + (570 - candidate.width) // 2
+            top = (index // 2) * 570 + (570 - candidate.height) // 2
+            comparison.paste(candidate, (left, top))
         content = [{
             "type": "input_image",
-            "image_url": f"data:image/jpeg;base64,{encode_jpeg(preview)}",
+            "image_url": f"data:image/jpeg;base64,{encode_jpeg(comparison)}",
             "detail": "high",
         }]
         schema = {
@@ -431,10 +438,10 @@ def normalize_invoice_photo(image_base64):
         try:
             result = request_invoice_json(
                 content,
-                "Определи, на сколько градусов по часовой стрелке нужно повернуть фото, "
-                "чтобы печатный текст накладной читался слева направо, а шапка документа "
-                "была сверху. Ориентируйся на текст, а не на форму кадра. "
-                "Если документ уже читается или направление текста неясно, верни 0.",
+                "На изображении четыре версии одного фото. Выбери версию, в которой "
+                "печатный текст накладной читается слева направо и шапка сверху. "
+                "Верхняя левая — 0, верхняя правая — 90, нижняя левая — 180, нижняя правая — 270. "
+                "Верни число выбранной позиции. Если ни одну определить нельзя, верни 0.",
                 schema,
                 "invoice_orientation",
             )
@@ -447,6 +454,29 @@ def normalize_invoice_photo(image_base64):
         if orientation in range(2, 9) or degrees:
             print(f"[normalize_invoice_photo] EXIF={orientation}, поворот по часовой={degrees}°", flush=True)
         return encode_jpeg(image.rotate(-degrees, expand=True)) if degrees else corrected
+
+
+def read_invoice_total(images):
+    content = [
+        {"type": "input_image", "image_url": f"data:image/jpeg;base64,{image}", "detail": "high"}
+        for image in images
+    ]
+    schema = {
+        "type": "object",
+        "properties": {"total": {"type": ["number", "null"]}},
+        "required": ["total"],
+        "additionalProperties": False,
+    }
+    instructions = (
+        "Прочитай напечатанную общую сумму документа с НДС. Найди под товарными позициями "
+        "итоговую строку 'Всего:', 'Всего', 'Итого' или 'Всего к оплате'. "
+        "Сопоставь её с колонкой 'Итого, руб' или 'Стоимость с налогом'. "
+        "Читай только пересечение итоговой строки и нужной колонки. "
+        "Если страниц несколько, просмотри их от последней к первой и найди общий итог документа. "
+        "Если виден только промежуточный итог, строка не читается или общий итог неоднозначен, верни null. "
+        "Не вычисляй сумму и не используй значения из строк товаров."
+    )
+    return request_invoice_json(content, instructions, schema, "invoice_total", model=OPENAI_TOTALS_MODEL)["total"]
 
 
 def group_invoice_pages(images):
@@ -601,7 +631,7 @@ def ask_for_supplier_confirmation(parsed, file_ids=None, source_chat_id=None, so
     buttons.append([{"text": "✏️ Другое название (введу сам)", "callback_data": f"pman:{conf_id}"}])
 
     text = (
-        f"🤔 Не уверен в поставщике — подпись бармена и накладная называют разных поставщиков.\n"
+        f"🤔 Проверь поставщика: распознанное название и подпись расходятся.\n"
         f"Дата: {parsed.get('date')}\n"
     )
     if parsed.get("kommentarii"):
@@ -753,7 +783,10 @@ def supplier_from_caption(caption):
     return name if len(name) >= 2 else None
 
 
-def process_invoice(images_base64, caption="", file_ids=None, source_chat_id=None, source_message_ids=None):
+def process_invoice(
+    images_base64, caption="", file_ids=None, source_chat_id=None, source_message_ids=None,
+    album_supplier_hint=None,
+):
     print(f"[process_invoice] старт, фото в накладной: {len(images_base64)}, подпись: {caption!r}", flush=True)
 
     if caption_has_money_amount(caption):
@@ -806,11 +839,35 @@ def process_invoice(images_base64, caption="", file_ids=None, source_chat_id=Non
             explanation = f"Сумма без НДС ({net}) плюс НДС ({tax}) не совпадает с прочитанным итогом ({gross})."
             parsed["kommentarii"] = " ".join(filter(None, [parsed.get("kommentarii"), explanation]))
 
+    if gross is not None and not parsed.get("summa_candidates"):
+        try:
+            verified_total = read_invoice_total(images_base64)
+        except Exception as e:
+            print(f"[process_invoice] не удалось перепроверить итог: {type(e).__name__}", flush=True)
+            verified_total = None
+        print(f"[process_invoice] проверка итога: первый={gross}, повторный={verified_total}", flush=True)
+        if verified_total is None or Decimal(str(verified_total)) != Decimal(str(gross)):
+            parsed["summa_candidates"] = [gross] if verified_total is None else [gross, verified_total]
+            explanation = (
+                "При повторном чтении не удалось подтвердить итоговую сумму."
+                if verified_total is None
+                else f"Два чтения строки итога дали разные суммы: {gross} и {verified_total}."
+            )
+            parsed["kommentarii"] = " ".join(filter(None, [parsed.get("kommentarii"), explanation]))
+
     cap_name = supplier_from_caption(caption)
     if cap_name:
         print(f"[process_invoice] поставщик взят из подписи: {cap_name!r} (ИИ прочитал: {parsed.get('postavshik')!r})", flush=True)
         parsed["postavshik"] = cap_name
         parsed["postavshik_candidates"] = []
+
+    if album_supplier_hint:
+        recognized = parsed.get("postavshik") or ""
+        company_form = r"\b(?:публичное акционерное общество|акционерное общество|общество с ограниченной ответственностью|пао|оао|зао|ао|ооо|ип)\b"
+        normalize = lambda name: re.sub(r"[^\w]+", "", re.sub(company_form, "", name.lower()))
+        if normalize(recognized) != normalize(album_supplier_hint):
+            names = [album_supplier_hint, recognized, *(parsed.get("postavshik_candidates") or [])]
+            parsed["postavshik_candidates"] = list(dict.fromkeys(name for name in names if name))
 
     supplier_candidates = [c for c in (parsed.get("postavshik_candidates") or []) if c]
     if supplier_candidates:
@@ -910,12 +967,14 @@ def split_album_invoices(item):
     if len(groups) == 1:
         return [item]
     caption_date = extract_date_from_caption(item["caption"])
+    supplier_hint = supplier_from_caption(item["caption"])
     return [
         {
             **item,
             "images": [images[index - 1] for index in group],
             "file_ids": [item["file_ids"][index - 1] for index in group],
             "caption": caption_date[:5] if caption_date else "",
+            "album_supplier_hint": supplier_hint,
             "source_message_ids": [],
         }
         for group in groups
@@ -944,6 +1003,7 @@ def run_batch(batch):
                     status = process_invoice(
                         invoice["images"], invoice["caption"], invoice["file_ids"],
                         invoice.get("source_chat_id"), invoice.get("source_message_ids"),
+                        album_supplier_hint=invoice.get("album_supplier_hint"),
                     )
                 except Exception as e:
                     print(f"[run_batch] ОШИБКА обработки накладной: {repr(e)}", flush=True)
