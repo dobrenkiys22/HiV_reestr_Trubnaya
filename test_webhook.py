@@ -74,16 +74,17 @@ class AlbumInvoiceTests(unittest.TestCase):
 class InvoiceValidationTests(unittest.TestCase):
     def test_caption_date_overrides_missing_or_wrong_date_from_photo(self):
         for photo_date in ("", "23.06.2023"):
-            parsed = {"postavshik": "Оптиком", "date": photo_date, "summa": 18184.09}
+            parsed = {"postavshik": "Оптиком", "date": photo_date, "summa": 18184.09, "uverennost": "high"}
             with (
                 self.subTest(photo_date=photo_date),
                 patch.object(bot, "SHEET_NAME", "Декабрь 2026"),
                 patch.object(bot, "recognize_invoice", return_value=parsed),
-                patch.object(bot, "read_invoice_total", return_value=18184.09),
+                patch.object(bot, "read_invoice_total") as verify,
                 patch.object(bot, "write_to_sheet", return_value={"status": "ok"}) as write,
             ):
                 self.assertEqual(bot.process_invoice(["photo"], "Оптиком 7.12"), "ok")
                 write.assert_called_once_with("Оптиком", "07.12.2026", 18184.09, "")
+                verify.assert_not_called()
 
     def test_old_year_blocks_write_even_with_high_confidence(self):
         parsed = {
@@ -119,6 +120,7 @@ class InvoiceValidationTests(unittest.TestCase):
         parsed = {
             "postavshik": "АО Оптиком", "date": datetime.now().strftime("%d.%m.%Y"),
             "summa_bez_naloga": 16664.20, "summa_naloga": 3332.84, "summa": 19997.04,
+            "uverennost": "medium",
         }
         with (
             patch.object(bot, "recognize_invoice", return_value=parsed),
@@ -134,6 +136,7 @@ class InvoiceValidationTests(unittest.TestCase):
         parsed = {
             "postavshik": "Милари", "date": datetime.now().strftime("%d.%m.%Y"),
             "summa_bez_naloga": 180658.87, "summa_naloga": 1865.89, "summa": 182524.76,
+            "uverennost": "low",
         }
         with (
             patch.object(bot, "recognize_invoice", return_value=parsed),
@@ -152,3 +155,15 @@ class InvoiceValidationTests(unittest.TestCase):
         row = {"row_label": "Всего к оплате", "net": 19109.15, "tax": 1865.89, "total": 21074.10}
         with patch.object(bot, "request_invoice_json", return_value=row):
             self.assertIsNone(bot.read_invoice_total(["page2"], require_total_row=True))
+
+    def test_total_found_only_by_second_read_requires_confirmation(self):
+        parsed = {"postavshik": "Метро", "date": datetime.now().strftime("%d.%m.%Y"), "summa": None}
+        with (
+            patch.object(bot, "recognize_invoice", return_value=parsed),
+            patch.object(bot, "read_invoice_total", return_value=16781.16),
+            patch.object(bot, "write_to_sheet") as write,
+            patch.object(bot, "ask_for_sum_confirmation") as confirm,
+        ):
+            self.assertEqual(bot.process_invoice(["photo"]), "pending")
+        write.assert_not_called()
+        self.assertEqual(confirm.call_args.args[0]["summa_candidates"], [16781.16])

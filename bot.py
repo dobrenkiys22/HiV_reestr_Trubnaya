@@ -776,6 +776,10 @@ def process_invoice(
         return "error"
 
     net, tax, gross = (parsed.get(field) for field in ("summa_bez_naloga", "summa_naloga", "summa"))
+    needs_second_read = (
+        gross is None or bool(parsed.get("summa_candidates"))
+        or parsed.get("uverennost") in ("low", "medium")
+    )
     if net is not None and tax is not None and gross is not None:
         expected = Decimal(str(net)) + Decimal(str(tax))
         if abs(expected - Decimal(str(gross))) > Decimal("0.01"):
@@ -785,7 +789,7 @@ def process_invoice(
             parsed["kommentarii"] = " ".join(filter(None, [parsed.get("kommentarii"), explanation]))
 
     cap_name = supplier_from_caption(caption)
-    if gross is not None and not parsed.get("summa_candidates"):
+    if needs_second_read:
         try:
             verified_total = read_invoice_total(images_base64)
         except Exception as e:
@@ -794,7 +798,10 @@ def process_invoice(
         print(f"[process_invoice] проверка итога: первый={gross}, повторный={verified_total}", flush=True)
         milari = re.search(r"\bмилари\b", cap_name or parsed.get("postavshik") or "", re.I)
         confirmed_on_last_page = False
-        if verified_total is not None and verified_total != gross and milari and len(images_base64) > 1:
+        if (
+            gross is not None and not parsed.get("summa_candidates")
+            and verified_total is not None and verified_total != gross and milari and len(images_base64) > 1
+        ):
             try:
                 last_page_total = read_invoice_total(images_base64[-1:], require_total_row=True)
             except Exception as e:
@@ -805,12 +812,14 @@ def process_invoice(
         if confirmed_on_last_page:
             parsed["summa"] = verified_total
         elif verified_total is None or verified_total != gross:
-            parsed["summa_candidates"] = [gross] if verified_total is None else [gross, verified_total]
-            explanation = (
-                "При повторном чтении не удалось подтвердить итоговую сумму."
-                if verified_total is None
-                else f"Два чтения строки итога дали разные суммы: {gross} и {verified_total}."
-            )
+            candidates = [gross, *(parsed.get("summa_candidates") or []), verified_total]
+            parsed["summa_candidates"] = list(dict.fromkeys(value for value in candidates if value is not None))
+            if verified_total is None:
+                explanation = "При повторном чтении не удалось подтвердить итоговую сумму."
+            elif gross is None:
+                explanation = f"Итог прочитан только при перепроверке: {verified_total}."
+            else:
+                explanation = f"Два чтения строки итога дали разные суммы: {gross} и {verified_total}."
             parsed["kommentarii"] = " ".join(filter(None, [parsed.get("kommentarii"), explanation]))
 
     if cap_name:
