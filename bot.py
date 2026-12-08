@@ -11,6 +11,7 @@ from decimal import Decimal
 
 import openpyxl
 from flask import Flask, request
+from PIL import Image, ImageOps
 import requests
 
 app = Flask(__name__)
@@ -402,6 +403,50 @@ def request_invoice_json(content, instructions, output_schema, schema_name):
                 time.sleep(2)
                 continue
     raise last_error
+
+
+def normalize_invoice_photo(image_base64):
+    def encode_jpeg(image):
+        output = BytesIO()
+        image.convert("RGB").save(output, format="JPEG", quality=95, subsampling=0)
+        return base64.b64encode(output.getvalue()).decode("ascii")
+
+    with Image.open(BytesIO(base64.b64decode(image_base64))) as source:
+        orientation = source.getexif().get(274, 1)
+        image = ImageOps.exif_transpose(source)
+        corrected = encode_jpeg(image) if orientation in range(2, 9) else image_base64
+        preview = image.copy()
+        preview.thumbnail((768, 768))
+        content = [{
+            "type": "input_image",
+            "image_url": f"data:image/jpeg;base64,{encode_jpeg(preview)}",
+            "detail": "high",
+        }]
+        schema = {
+            "type": "object",
+            "properties": {"clockwise_degrees": {"type": "integer", "enum": [0, 90, 180, 270]}},
+            "required": ["clockwise_degrees"],
+            "additionalProperties": False,
+        }
+        try:
+            result = request_invoice_json(
+                content,
+                "Определи, на сколько градусов по часовой стрелке нужно повернуть фото, "
+                "чтобы печатный текст накладной читался слева направо, а шапка документа "
+                "была сверху. Ориентируйся на текст, а не на форму кадра. "
+                "Если документ уже читается или направление текста неясно, верни 0.",
+                schema,
+                "invoice_orientation",
+            )
+            degrees = result["clockwise_degrees"]
+            if degrees not in (0, 90, 180, 270):
+                raise ValueError("Недопустимый угол поворота.")
+        except Exception as e:
+            print(f"[normalize_invoice_photo] не удалось определить поворот: {type(e).__name__}", flush=True)
+            return corrected
+        if orientation in range(2, 9) or degrees:
+            print(f"[normalize_invoice_photo] EXIF={orientation}, поворот по часовой={degrees}°", flush=True)
+        return encode_jpeg(image.rotate(-degrees, expand=True)) if degrees else corrected
 
 
 def group_invoice_pages(images):
@@ -884,6 +929,8 @@ def run_batch(batch):
         counts = {"ok": 0, "pending": 0, "error": 0, "skipped": 0}
         for item in batch:
             try:
+                if not caption_has_money_amount(item["caption"]):
+                    item = {**item, "images": [normalize_invoice_photo(image) for image in item["images"]]}
                 invoices = split_album_invoices(item)
             except Exception as e:
                 print(f"[run_batch] ОШИБКА разделения альбома: {repr(e)}", flush=True)
