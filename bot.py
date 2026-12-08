@@ -18,7 +18,7 @@ app = Flask(__name__)
 
 TELEGRAM_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 OPENAI_API_KEY = os.environ["OPENAI_API_KEY"]
-OPENAI_MODEL = os.environ.get("OPENAI_MODEL", "gpt-4.1")
+OPENAI_MODEL = os.environ.get("OPENAI_MODEL", "gpt-6.2-sol")
 OPENAI_TOTALS_MODEL = os.environ.get("OPENAI_TOTALS_MODEL", "gpt-5.4-mini-2026-03-17")
 APPS_SCRIPT_URL = os.environ["APPS_SCRIPT_URL"]
 MANAGER_CHAT_ID = os.environ["MANAGER_CHAT_ID"]
@@ -369,6 +369,7 @@ def recognize_invoice(images_base64, caption=""):
 
 
 def request_invoice_json(content, instructions, output_schema, schema_name, model=None):
+    selected_model = model or OPENAI_MODEL
     last_error = None
     for attempt in range(1, 3):  # одна попытка + один автоповтор
         try:
@@ -379,8 +380,8 @@ def request_invoice_json(content, instructions, output_schema, schema_name, mode
                     "content-type": "application/json",
                 },
                 json={
-                    "model": model or OPENAI_MODEL,
-                    "max_output_tokens": 1000,
+                    "model": selected_model,
+                    "max_output_tokens": 4096 if selected_model.startswith("gpt-6.2-sol") else 1000,
                     "instructions": instructions,
                     "input": [{"role": "user", "content": content}],
                     "text": {"format": {"type": "json_schema", "name": schema_name, "strict": True, "schema": output_schema}},
@@ -392,6 +393,14 @@ def request_invoice_json(content, instructions, output_schema, schema_name, mode
                 print(f"[recognize_invoice] тело ответа при ошибке: {resp.text[:500]}", flush=True)
             resp.raise_for_status()
             data = resp.json()
+            usage = data.get("usage")
+            if usage:
+                cached = (usage.get("input_tokens_details") or {}).get("cached_tokens", 0)
+                print(
+                    f"[openai_usage] этап={schema_name} модель={data.get('model') or selected_model} "
+                    f"вход={usage.get('input_tokens')} кэш={cached} выход={usage.get('output_tokens')}",
+                    flush=True,
+                )
             text = "".join(
                 item.get("text", "")
                 for output_item in data.get("output", [])
