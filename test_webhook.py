@@ -1,5 +1,6 @@
 import os
 import unittest
+from datetime import datetime
 from unittest.mock import patch
 
 with patch.dict(os.environ, {
@@ -62,7 +63,7 @@ class AlbumInvoiceTests(unittest.TestCase):
 
     def test_two_invoices_are_written_separately(self):
         invoices = [
-            {"postavshik": "Альфа Трейд", "date": "07.12.2026", "summa": amount}
+            {"postavshik": "Альфа Трейд", "date": datetime.now().strftime("%d.%m.%Y"), "summa": amount}
             for amount in (14880, 7680)
         ]
         with (
@@ -114,3 +115,35 @@ class AlbumInvoiceTests(unittest.TestCase):
                 bot.run_batch([self.album])
                 write.assert_not_called()
                 send_photos.assert_called_once_with("42", ["file-1", "file-2"])
+
+
+class InvoiceValidationTests(unittest.TestCase):
+    def test_old_year_blocks_write_even_with_high_confidence(self):
+        parsed = {
+            "postavshik": "Оптиком", "date": "07.12.2020",
+            "summa": 17725.53, "uverennost": "high",
+        }
+        with (
+            patch.object(bot, "recognize_invoice", return_value=parsed),
+            patch.object(bot, "write_to_sheet") as write,
+            patch.object(bot, "tg_send_message"),
+            patch.object(bot, "tg_send_invoice_photos") as send_photos,
+        ):
+            self.assertEqual(bot.process_invoice(["photo"], file_ids=["file"]), "error")
+        write.assert_not_called()
+        send_photos.assert_called_once_with("42", ["file"])
+
+    def test_inconsistent_amounts_require_confirmation(self):
+        parsed = {
+            "postavshik": "Оптиком", "date": datetime.now().strftime("%d.%m.%Y"),
+            "summa_bez_naloga": 14505.61, "summa_naloga": 3191.23,
+            "summa": 17725.53, "uverennost": "high",
+        }
+        with (
+            patch.object(bot, "recognize_invoice", return_value=parsed),
+            patch.object(bot, "write_to_sheet") as write,
+            patch.object(bot, "ask_for_sum_confirmation") as confirm,
+        ):
+            self.assertEqual(bot.process_invoice(["photo"]), "pending")
+        write.assert_not_called()
+        self.assertEqual(confirm.call_args.args[0]["summa_candidates"], [17725.53])

@@ -7,6 +7,7 @@ import threading
 import uuid
 from io import BytesIO
 from datetime import datetime
+from decimal import Decimal
 
 import openpyxl
 from flask import Flask, request
@@ -736,6 +737,35 @@ def process_invoice(images_base64, caption="", file_ids=None, source_chat_id=Non
         tg_send_invoice_photos(MANAGER_CHAT_ID, file_ids)
         tg_send_message(MANAGER_CHAT_ID, f"⚠️ Не удалось распознать накладную.\nОшибка: {e}")
         return "error"
+
+    try:
+        invoice_date = datetime.strptime(parsed.get("date") or "", "%d.%m.%Y").date()
+    except ValueError:
+        invoice_date = None
+    today = datetime.now().date()
+    allowed_years = {today.year}
+    if today.month == 1:
+        allowed_years.add(today.year - 1)
+    if invoice_date is None or invoice_date.year not in allowed_years:
+        print("[process_invoice] запись остановлена: дата требует проверки", flush=True)
+        tg_send_invoice_photos(MANAGER_CHAT_ID, file_ids)
+        tg_send_message(
+            MANAGER_CHAT_ID,
+            "⚠️ Накладная не записана: проверьте дату на фото и внесите запись вручную.\n"
+            f"Поставщик: {parsed.get('postavshik') or 'не прочитан'}\n"
+            f"Дата: {parsed.get('date') or 'не прочитана'}\n"
+            f"Сумма: {parsed.get('summa') if parsed.get('summa') is not None else 'не прочитана'}",
+        )
+        return "error"
+
+    net, tax, gross = (parsed.get(field) for field in ("summa_bez_naloga", "summa_naloga", "summa"))
+    if net is not None and tax is not None and gross is not None:
+        expected = Decimal(str(net)) + Decimal(str(tax))
+        if abs(expected - Decimal(str(gross))) > Decimal("0.01"):
+            candidates = parsed.get("summa_candidates") or []
+            parsed["summa_candidates"] = candidates if gross in candidates else [gross, *candidates]
+            explanation = f"Сумма без НДС ({net}) плюс НДС ({tax}) не совпадает с прочитанным итогом ({gross})."
+            parsed["kommentarii"] = " ".join(filter(None, [parsed.get("kommentarii"), explanation]))
 
     cap_name = supplier_from_caption(caption)
     if cap_name:
