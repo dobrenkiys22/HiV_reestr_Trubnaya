@@ -348,6 +348,10 @@ def recognize_invoice(images_base64, caption=""):
         "additionalProperties": False,
     }
 
+    return request_invoice_json(content, SYSTEM_PROMPT, output_schema, "invoice")
+
+
+def request_invoice_json(content, instructions, output_schema, schema_name):
     last_error = None
     for attempt in range(1, 3):  # одна попытка + один автоповтор
         try:
@@ -360,9 +364,9 @@ def recognize_invoice(images_base64, caption=""):
                 json={
                     "model": OPENAI_MODEL,
                     "max_output_tokens": 1000,
-                    "instructions": SYSTEM_PROMPT,
+                    "instructions": instructions,
                     "input": [{"role": "user", "content": content}],
-                    "text": {"format": {"type": "json_schema", "name": "invoice", "strict": True, "schema": output_schema}},
+                    "text": {"format": {"type": "json_schema", "name": schema_name, "strict": True, "schema": output_schema}},
                 },
                 timeout=60,
             )
@@ -389,6 +393,36 @@ def recognize_invoice(images_base64, caption=""):
                 time.sleep(2)
                 continue
     raise last_error
+
+
+def group_invoice_pages(images):
+    content = []
+    for index, image in enumerate(images, start=1):
+        content.extend([
+            {"type": "input_text", "text": f"Фото {index}"},
+            {"type": "input_image", "image_url": f"data:image/jpeg;base64,{image}", "detail": "high"},
+        ])
+    instructions = (
+        "Распредели пронумерованные фото по бумажным накладным. "
+        "Смотри на номер УПД или накладной в шапке, признаки продолжения таблицы и номера страниц. "
+        "Разные номера документов означают разные накладные даже при одном поставщике и дате. "
+        "Одинаковый поставщик или дата сами по себе не доказывают, что страницы относятся к одному документу. "
+        "Верни группы номеров фото, начиная с 1. Каждое фото должно входить ровно в одну группу. "
+        "Если принадлежность страницы нельзя надёжно определить, верни groups: []. "
+        "Не извлекай суммы."
+    )
+    schema = {
+        "type": "object",
+        "properties": {"groups": {"type": "array", "items": {"type": "array", "items": {"type": "integer"}}}},
+        "required": ["groups"],
+        "additionalProperties": False,
+    }
+    groups = request_invoice_json(content, instructions, schema, "invoice_page_groups")["groups"]
+    if not groups or any(not group for group in groups):
+        raise ValueError("Не удалось определить, какие фото относятся к одной накладной.")
+    if sorted(index for group in groups for index in group) != list(range(1, len(images) + 1)):
+        raise ValueError("Распределение фото по накладным неполное или содержит повторы.")
+    return sorted(sorted(group) for group in groups)
 
 
 def timeout_hint(e):
@@ -778,26 +812,58 @@ def _plural_nakl(n):
     return "накладных"
 
 
+def split_album_invoices(item):
+    images = item["images"]
+    if len(images) < 2 or caption_has_money_amount(item["caption"]):
+        return [item]
+    groups = group_invoice_pages(images)
+    if len(groups) == 1:
+        return [item]
+    return [
+        {
+            **item,
+            "images": [images[index - 1] for index in group],
+            "file_ids": [item["file_ids"][index - 1] for index in group],
+            "caption": "",
+            "source_message_ids": [],
+        }
+        for group in groups
+    ]
+
+
 def run_batch(batch):
     global batch_running
     try:
-        n = len(batch)
-        tg_send_message(MANAGER_CHAT_ID, f"📥 Получено накладных: {n}. Начинаю вносить в реестр.")
+        tg_send_message(MANAGER_CHAT_ID, "📥 Получены фото накладных. Начинаю разбор и запись в реестр.")
         counts = {"ok": 0, "pending": 0, "error": 0, "skipped": 0}
         for item in batch:
             try:
-                status = process_invoice(item["images"], item["caption"], item["file_ids"], item.get("source_chat_id"), item.get("source_message_ids"))
+                invoices = split_album_invoices(item)
             except Exception as e:
-                print(f"[run_batch] ОШИБКА обработки накладной: {repr(e)}", flush=True)
+                print(f"[run_batch] ОШИБКА разделения альбома: {repr(e)}", flush=True)
+                counts["error"] += 1
+                tg_send_invoice_photos(MANAGER_CHAT_ID, item["file_ids"])
+                tg_send_message(MANAGER_CHAT_ID, "⚠️ Не удалось разделить альбом. Пришлите каждую накладную отдельным сообщением или альбомом.")
+                continue
+            statuses = []
+            for invoice in invoices:
                 try:
+                    status = process_invoice(
+                        invoice["images"], invoice["caption"], invoice["file_ids"],
+                        invoice.get("source_chat_id"), invoice.get("source_message_ids"),
+                    )
+                except Exception as e:
+                    print(f"[run_batch] ОШИБКА обработки накладной: {repr(e)}", flush=True)
                     tg_send_message(MANAGER_CHAT_ID, f"⚠️ Ошибка при обработке накладной: {e}")
-                except Exception:
-                    pass
-                status = "error"
-            counts[status if status in counts else "error"] += 1
+                    status = "error"
+                statuses.append(status)
+                counts[status if status in counts else "error"] += 1
+            if len(invoices) > 1 and all(status == "ok" for status in statuses):
+                for message_id in item.get("source_message_ids") or []:
+                    tg_react_heart(item.get("source_chat_id") or MANAGER_CHAT_ID, message_id)
         tg_send_message(
             MANAGER_CHAT_ID,
-            f"🏁 Разбор закончен. Получено накладных: {n}.\n"
+            "🏁 Разбор закончен.\n"
             f"✅ Успешно внесено: {counts['ok']}\n"
             f"⚠️ Ошибок: {counts['error']}\n"
             f"⏳ Ожидают вашего подтверждения: {counts['pending']}",

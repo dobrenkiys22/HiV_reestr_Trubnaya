@@ -48,3 +48,51 @@ class WebhookTests(unittest.TestCase):
         else:
             send_message.assert_not_called()
             thread.assert_not_called()
+
+
+class AlbumInvoiceTests(unittest.TestCase):
+    def setUp(self):
+        self.album = {
+            "images": ["photo-1", "photo-2"],
+            "caption": "Альфа Трейд 07.12",
+            "file_ids": ["file-1", "file-2"],
+            "source_chat_id": -100123,
+            "source_message_ids": [123],
+        }
+
+    def test_two_invoices_are_written_separately(self):
+        invoices = [
+            {"postavshik": "Альфа Трейд", "date": "07.12.2026", "summa": amount}
+            for amount in (14880, 7680)
+        ]
+        with (
+            patch.object(bot, "request_invoice_json", return_value={"groups": [[1], [2]]}),
+            patch.object(bot, "recognize_invoice", side_effect=invoices) as recognize,
+            patch.object(bot, "write_to_sheet", return_value={"status": "ok"}) as write,
+            patch.object(bot, "tg_send_message"),
+            patch.object(bot, "tg_react_heart") as react,
+        ):
+            bot.run_batch([self.album])
+
+        self.assertEqual([call.args for call in recognize.call_args_list], [
+            (["photo-1"], ""), (["photo-2"], ""),
+        ])
+        self.assertEqual([call.args[2] for call in write.call_args_list], [14880, 7680])
+        react.assert_called_once_with(-100123, 123)
+
+    def test_pages_of_one_invoice_stay_together(self):
+        with patch.object(bot, "request_invoice_json", return_value={"groups": [[2, 1]]}):
+            self.assertEqual(bot.split_album_invoices(self.album), [self.album])
+
+    def test_ambiguous_or_invalid_grouping_does_not_write(self):
+        for groups in ([], [[1], [1]], [[1]]):
+            with (
+                self.subTest(groups=groups),
+                patch.object(bot, "request_invoice_json", return_value={"groups": groups}),
+                patch.object(bot, "write_to_sheet") as write,
+                patch.object(bot, "tg_send_message"),
+                patch.object(bot, "tg_send_invoice_photos") as send_photos,
+            ):
+                bot.run_batch([self.album])
+                write.assert_not_called()
+                send_photos.assert_called_once_with("42", ["file-1", "file-2"])
