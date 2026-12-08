@@ -1353,19 +1353,18 @@ def webhook():
             return "ok"
 
     if "photo" not in msg:
-        if not is_manager_chat:
-            print(f"[webhook] игнорирую не-фото сообщение из чата {chat_id}", flush=True)
-            return "ok"
-        if "document" in msg:
+        if "document" in msg and (is_manager_chat or is_source_group):
             doc = msg["document"]
             file_name = doc.get("file_name", "")
-            if file_name.lower().endswith((".xlsx", ".xls")):
-                tg_send_message(chat_id, "🔄 Получил файл сверки, сравниваю с реестром...")
-                threading.Thread(target=process_sverka_file, args=(chat_id, doc["file_id"]), daemon=True).start()
-            else:
-                tg_send_message(chat_id, "Это не похоже на xlsx-файл сверки — присылай файл от бухгалтера в формате Excel.")
+            if file_name.lower().endswith(".xlsx"):
+                tg_send_message(MANAGER_CHAT_ID, "🔄 Получил файл сверки, сравниваю с реестром...")
+                threading.Thread(
+                    target=process_sverka_file, args=(MANAGER_CHAT_ID, doc["file_id"]), daemon=True
+                ).start()
+            elif is_manager_chat or file_name.lower().endswith(".xls"):
+                tg_send_message(MANAGER_CHAT_ID, "Пришли файл сверки в формате .xlsx.")
         else:
-            print("[webhook] в message нет photo и нет document, пропускаю", flush=True)
+            print(f"[webhook] игнорирую не-фото сообщение из чата {chat_id}", flush=True)
         return "ok"
 
     file_id = msg["photo"][-1]["file_id"]  # самое крупное по размеру фото
